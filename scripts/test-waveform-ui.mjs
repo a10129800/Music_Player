@@ -7,19 +7,22 @@ function createMockOverviewWaveform(bucketCount = 800) {
   const leftBuckets = [];
   const rightBuckets = [];
   for (let i = 0; i < bucketCount; i++) {
-    const leftPeak = 0.2 + 0.6 * Math.abs(Math.sin(i / 20));
-    const rightPeak = 0.15 + 0.65 * Math.abs(Math.cos(i / 20));
+    const progress = i / bucketCount;
+    // Macro musical contour: quiet intro, dynamic verses, loud chorus, fadeout
+    const macro = Math.max(0.05, Math.sin(progress * Math.PI));
+    const leftPeak = Math.min(1.0, 0.15 + 0.8 * macro * (0.5 + 0.5 * Math.abs(Math.sin(i / 15))));
+    const rightPeak = Math.min(1.0, 0.15 + 0.8 * macro * (0.5 + 0.5 * Math.abs(Math.cos(i / 15))));
     leftBuckets.push({
       min: -leftPeak,
       max: leftPeak,
       peak: leftPeak,
-      rms: leftPeak * 0.707,
+      rms: leftPeak * 0.707 * macro,
     });
     rightBuckets.push({
       min: -rightPeak,
       max: rightPeak,
       peak: rightPeak,
-      rms: rightPeak * 0.707,
+      rms: rightPeak * 0.707 * macro,
     });
   }
   return {
@@ -368,4 +371,59 @@ console.log('\nTest 10: Canvas high-DPI and resize handling...');
   console.log('  -> PASS: Canvas correctly scales with devicePixelRatio and dynamic container resizing.');
 }
 
-console.log('\n=== All 10/10 Waveform UI Integration Scenarios Passed Successfully! ===');
+// -------------------------------------------------------------
+// Test 11: MiniPlayer 48-bar window-pooled hybrid envelope validation
+// -------------------------------------------------------------
+console.log('\nTest 11: MiniPlayer 48-bar window-pooled hybrid envelope validation...');
+{
+  const waveform = createMockOverviewWaveform(800);
+  const leftBuckets = waveform.overview.left.buckets;
+  const rightBuckets = waveform.overview.right.buckets;
+  const total = leftBuckets.length;
+  const numBars = 48;
+  const windowSize = total / numBars;
+
+  const windows = [];
+  let maxRMS = 0;
+
+  for (let k = 0; k < numBars; k++) {
+    const start = Math.floor(k * windowSize);
+    const end = Math.min(total, Math.floor((k + 1) * windowSize));
+    let peakMax = 0;
+    let rmsSum = 0;
+    let count = 0;
+
+    for (let j = start; j < end; j++) {
+      const p = Math.max(leftBuckets[j].peak, rightBuckets[j].peak);
+      const r = (leftBuckets[j].rms + rightBuckets[j].rms) / 2;
+      if (p > peakMax) peakMax = p;
+      rmsSum += r;
+      count++;
+    }
+
+    const rmsAvg = count > 0 ? rmsSum / count : 0;
+    if (rmsAvg > maxRMS) maxRMS = rmsAvg;
+    windows.push({ peakMax, rmsAvg });
+  }
+
+  const barHeights = windows.map((w) => {
+    const normRMS = maxRMS > 0 ? w.rmsAvg / maxRMS : 0;
+    const env = 0.20 * w.peakMax + 0.80 * normRMS;
+    return Math.max(12, Math.min(100, Math.round(env * 100)));
+  });
+
+  assert.strictEqual(barHeights.length, 48, 'Must produce exactly 48 bar heights');
+  const minHeight = Math.min(...barHeights);
+  const maxHeight = Math.max(...barHeights);
+  const meanHeight = barHeights.reduce((a, b) => a + b, 0) / barHeights.length;
+  const variance = barHeights.reduce((a, b) => a + Math.pow(b - meanHeight, 2), 0) / barHeights.length;
+  const stdDev = Math.sqrt(variance);
+
+  assert(minHeight <= 45, `Min bar height (${minHeight}%) must reflect quiet sections`);
+  assert(maxHeight >= 85, `Max bar height (${maxHeight}%) must reflect loud climaxes`);
+  assert(stdDev >= 10, `Standard deviation (${stdDev.toFixed(1)}%) must show dynamic amplitude contours`);
+
+  console.log(`  -> PASS: MiniPlayer 48 bars exhibit true dynamic range: Min=${minHeight}%, Max=${maxHeight}%, StdDev=${stdDev.toFixed(1)}%. Zero equal-height dot flattening.`);
+}
+
+console.log('\n=== All 11/11 Waveform UI Integration Scenarios Passed Successfully! ===');

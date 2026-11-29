@@ -137,17 +137,48 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
   }, [currentTrack?.id]);
 
   // Sample 48 bars for MiniPlayer scrub preview from real decoded waveform
-  const waveformPeaks: number[] = useMemo(() => {
+  // Uses window-pooled Peak & RMS hybrid envelope to prevent brickwall limiter saturation
+  const waveformBars: number[] = useMemo(() => {
     if (overviewData?.left?.buckets && Array.isArray(overviewData.left.buckets)) {
-      const buckets = overviewData.left.buckets;
-      const step = Math.max(1, Math.floor(buckets.length / 48));
-      const sampled: number[] = [];
-      for (let i = 0; i < buckets.length && sampled.length < 48; i += step) {
-        const leftPeak = buckets[i]?.peak ?? 0;
-        const rightPeak = overviewData.right?.buckets?.[i]?.peak ?? leftPeak;
-        sampled.push(Math.max(leftPeak, rightPeak));
+      const leftBuckets = overviewData.left.buckets;
+      const rightBuckets = overviewData.right?.buckets || leftBuckets;
+      const total = leftBuckets.length;
+      if (total === 0) return [];
+
+      const numBars = 48;
+      const windowSize = total / numBars;
+
+      // Pass 1: Aggregate window Peak and RMS energy across left/right channels
+      const windows: { peakMax: number; rmsAvg: number }[] = [];
+      let maxRMS = 0;
+
+      for (let k = 0; k < numBars; k++) {
+        const start = Math.floor(k * windowSize);
+        const end = Math.min(total, Math.floor((k + 1) * windowSize));
+        let peakMax = 0;
+        let rmsSum = 0;
+        let count = 0;
+
+        for (let j = start; j < end; j++) {
+          const p = Math.max(leftBuckets[j]?.peak ?? 0, rightBuckets[j]?.peak ?? 0);
+          const r = ((leftBuckets[j]?.rms ?? 0) + (rightBuckets[j]?.rms ?? 0)) / 2;
+          if (p > peakMax) peakMax = p;
+          rmsSum += r;
+          count++;
+        }
+
+        const rmsAvg = count > 0 ? rmsSum / count : 0;
+        if (rmsAvg > maxRMS) maxRMS = rmsAvg;
+        windows.push({ peakMax, rmsAvg });
       }
-      return sampled;
+
+      // Pass 2: Perceptual hybrid envelope (20% transient peak + 80% normalized RMS loudness)
+      // Clamped between 12% (clearly visible baseline) and 100% (full height)
+      return windows.map((w) => {
+        const normRMS = maxRMS > 0 ? w.rmsAvg / maxRMS : 0;
+        const env = 0.20 * w.peakMax + 0.80 * normRMS;
+        return Math.max(12, Math.min(100, Math.round(env * 100)));
+      });
     }
     return [];
   }, [overviewData]);
@@ -162,8 +193,8 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
 
         {/* Waveform Visualization + Slider overlay */}
         <div className="relative flex-1 h-6 flex items-center cursor-pointer">
-          {/* Fallback Progress Track (visible when no waveform peaks) */}
-          {waveformPeaks.length === 0 && (
+          {/* Fallback Progress Track (visible when no waveform bars) */}
+          {waveformBars.length === 0 && (
             <div className="absolute inset-0 flex items-center">
               <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
                 <div
@@ -174,21 +205,22 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
             </div>
           )}
 
-          {/* Mini Waveform preview */}
-          {waveformPeaks.length > 0 && (
-            <div className="absolute inset-0 flex items-center gap-[2px] opacity-50 group-hover:opacity-80 transition">
-              {waveformPeaks.slice(0, 48).map((peak, idx) => {
-                const isPast = (idx / Math.min(48, waveformPeaks.length)) * 100 <= progressPercent;
+          {/* Mini Waveform preview: 48 slender amplitude bars with real dynamic contours */}
+          {waveformBars.length > 0 && (
+            <div className="absolute inset-0 flex items-center w-full h-full opacity-65 group-hover:opacity-90 transition">
+              {waveformBars.map((heightPercent, idx) => {
+                const isPast = (idx / waveformBars.length) * 100 <= progressPercent;
                 return (
-                  <div
-                    key={idx}
-                    className={`flex-1 rounded-full transition-all ${
-                      isPast
-                        ? 'bg-gradient-to-t from-indigo-500 to-purple-400'
-                        : 'bg-slate-700'
-                    }`}
-                    style={{ height: `${Math.max(15, peak * 100)}%` }}
-                  />
+                  <div key={idx} className="flex-1 flex items-center justify-center h-full">
+                    <div
+                      className={`w-[3px] rounded-[1.5px] transition-all duration-75 ${
+                        isPast
+                          ? 'bg-gradient-to-t from-indigo-500 to-purple-400'
+                          : 'bg-slate-600/80 group-hover:bg-slate-500/90'
+                      }`}
+                      style={{ height: `${heightPercent}%` }}
+                    />
+                  </div>
                 );
               })}
             </div>

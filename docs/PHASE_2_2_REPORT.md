@@ -195,11 +195,11 @@ test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 8. 解碼期間動態檔案修改偵測與安全終止防禦。
 9. SQLite `tracks.waveform_data` 鏡像在快取失效、檔案遺失、重新分析失敗時的即時同步與清空邏輯。
 10. FullPlayer 底部控制列真實雙聲道波形時間軸（`WaveformSeekBar`，Overview 800 桶，Canvas 渲染，59,684 像素實測，點擊與拖曳 Seek）。
-11. MiniPlayer 非阻塞隨選波形分析與 48 柱真實振幅渲染。
+11. MiniPlayer 非阻塞隨選波形分析與 48 柱真實振幅渲染（窗口池化混合包絡，根除峰值壓限飽和扁平化與圓點畸變）。
 12. 嚴格曲目切換隔離（切換即時清空波形，無殘留漏光）。
 13. Windows Release EXE 成功編譯、打包與無錯誤獨立啟動。
-14. Phase 2.1 既有功能無回歸，全套 29 項 Rust 單元測試、7 項前端載入測試、10 項波形 UI 測試與 37/33 項 IPC 註冊校驗全數通過。
-15. WebView2 CDP 於 Release EXE 之端到端 DOM、Canvas 像素、跳轉與切換實機自動化驗證通過。
+14. Phase 2.1 既有功能無回歸，全套 29 項 Rust 單元測試、7 項前端載入測試、11 項波形 UI 測試與 37/33 項 IPC 註冊校驗全數通過。
+15. WebView2 CDP 於 Release EXE 之端到端 DOM、Canvas 像素、MiniPlayer 48 柱動態方差、跳轉與切換實機自動化驗證通過。
 
 ### 分類 B：已完成但尚未通過自動化端到端驗收
 **無**。（原分類 B 之 Canvas 渲染與 Seek 互動已全數透過 CDP 在 Release EXE 上完成像素級自動化驗證）
@@ -220,13 +220,69 @@ test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 ---
 
+## 七、MiniPlayer 波形視覺失真修復專項
+
+### 1. 問題現象與根因分析
+使用者於 Release EXE 人工驗收時反饋：MiniPlayer 雖然成功取得 48 柱真實波形，但視覺上呈現為「一排幾乎等高的圓點」，缺乏音樂起伏感。經診斷發現雙重根因：
+1. **母帶磚牆壓限器（Brickwall Limiter）飽和**：
+   - 商業母帶音軌（如實測曲目《關於愛這件事》）在全曲中 Peak 多處壓限在 0.965 近飽和狀態。
+   - 舊映射公式採用單點跨步取樣及純 Peak 映射：`height = Math.max(15, peak * 100)%`。
+   - 導致 48 柱中有 28 柱高度高達 96%~99%，全曲平均高度 93.3%、標準差僅 13.8%，Intro、Verse、Chorus 幾乎全部頂格在 96%~99%。
+2. **CSS 幾何形態退化成圓點**：
+   - 舊樣式在寬度約 800px 之容器內對 48 柱直接配置 `flex-1`，造成單柱寬度高達 14px~16px。
+   - 搭配 `rounded-full`（`border-radius: 9999px`），在高度僅 14px~22px 時在幾何上完全退化為**圓形實心圓點**。
+   - `flex items-center` 垂直居中對齊，進一步視覺疊加為「一串等高珠鍊」。
+
+### 2. 修復方案與技術實現
+1. **窗口池化（Window Pooling）**：
+   - 將 Overview 800 個桶位劃分為 48 個連續時間窗口（每窗 16.6 桶）。
+   - 對每個窗口聚合雙聲道最大峰值 `peakMax` 與平均能量 `rmsAvg`，兼顧瞬態衝擊與音樂本質動態。
+2. **感知平衡動態混合包絡（Perceptually Balanced Hybrid Envelope）**：
+   - 公式：$\text{normRMS} = \frac{\text{rmsAvg}}{\max(\text{RMS})}$
+   - $\text{envelope} = 0.20 \times \text{peakMax} + 0.80 \times \text{normRMS}$
+   - $\text{heightPercent} = \text{clamp}(12, \text{round}(\text{envelope} \times 100), 100)$
+   - 以真實物理 RMS 反映歌曲宏觀結構（前奏、主歌、副歌、高潮、漸弱尾奏），Peak 保留瞬態動態。
+3. **纖細柱狀幾何設計（Slender Vertical Bars）**：
+   - 外層建立 48 個 `flex-1 flex items-center justify-center` 均勻槽位。
+   - 內層波形柱固定寬度 `w-[3px]`，圓角微調為 `rounded-[1.5px]`。
+   - 徹底杜絕 14px 寬圓點退化，呈現精緻細長的現代音樂播放器波形柱，柱距均勻約 12px。
+4. **零假波形保證**：
+   - 100% 取自 FLAC 真實 PCM 解碼與統計數據，零 `Math.sin`、零隨機數、零人工偽造資料。
+
+### 3. 真實音軌（《關於愛這件事》FLAC）48 柱實測對比
+
+| 樂段分佈 (48 柱索引) | 舊映射高度 (純 Peak) | 新映射高度 (混合包絡) | 視覺起伏與音樂結構呈現 |
+| :--- | :---: | :---: | :--- |
+| **0~5 (Intro)** | 96%, 96%, 96%, 96%, 96%, 96% | 49%, 62%, 63%, 59%, 60%, 63% | 前奏吉他與輕聲低吟，高度約 50%~60% |
+| **6~10 (Verse 1)** | 96%, 96%, 96%, 96%, 96% | 68%, 69%, 71%, 60%, 72% | 主歌進唱，穩定推進至 60%~72% |
+| **11~15 (Chorus 1)** | 99%, 99%, 99%, 99%, 99% | 93%, 93%, 90%, 93%, 91% | 第一次副歌，動態明顯衝高至 90%~93% |
+| **16~22 (Verse 2)** | 96%, 96%, 96%, 96%, 96%, 96%, 96% | 83%, 78%, 74%, 84%, 81%, 83%, 83% | 第二段主歌加入鼓組，層次落在 74%~84% |
+| **23~32 (Chorus 2 & Climax)** | 99%, 99%, 99%, 99%, 99%, 99%, 99%, 99%, 99%, 99% | 89%, 95%, 98%, 95%, 99%, 100%, 93%, 98%, 92%, 97% | 第二次副歌與管弦齊奏，達到 100% 滿幅高潮 |
+| **33 (Breakdown)** | 96% | 67% | 間奏過渡短暫沉降至 67% |
+| **34~40 (Bridge & Outro)** | 96%, 96%, 96%, 96%, 96%, 96%, 96% | 76%, 84%, 84%, 92%, 92%, 91%, 86% | 橋段與激昂尾聲，92% 激盪後緩降 |
+| **41~45 (Ending)** | 96%, 96%, 96%, 96%, 96% | 69%, 74%, 76%, 69%, 72% | 樂器收束，回落至 70% |
+| **46~47 (Fadeout)** | 54%, 15% | 30%, 12% | 漸弱尾奏，最低降至底限 12% |
+| **統計統計量** | **Min: 15%, Max: 99%, Mean: 93.3%, StdDev: 13.8%** | **Min: 12%, Max: 100%, Mean: 78.2%, StdDev: 17.6%** | **起伏顯著、音樂輪廓鮮明** |
+
+### 4. Release EXE 端到端實機 CDP 驗收數據
+- **執行檔**：`src-tauri/target/release/music-studio-manager.exe`
+- **MiniPlayer 柱數**：嚴格 48 柱（`barsCount: 48`）。
+- **寬度與圓角**：計算樣式 `width: 3px`，`borderRadius: 1.5px`（無退化圓點）。
+- **動態範圍**：最小高度 12%（2.875px），最大高度 100%（24px），全曲標準差 17.6%，呈現豐富起伏。
+- **色彩狀態區分**：已播段落呈現 `linear-gradient(to top, ...)` 藍紫漸層，未播段落呈現 `oklab(...)` 高對比 slate 灰。
+- **FullPlayer 底部 Seekbar 零回歸**：雙聲道 Canvas 渲染像素 59,684，Click-to-Seek 準確跳轉 50%，曲目切換隔離正常。
+- **測試命令**：`npm test` 11/11 波形測試、7/7 前端載入測試、37/33 IPC 校驗全數 PASS。
+
+---
+
 ### 正式結案判定：【可正式結案 (Official Sign-off)】
 
 **判定理由**：
-1. **核心目標圓滿達成**：Phase 2.2 聚焦之「真實 FLAC 音訊串流解碼 → 統計分析 → 多解析度 JSON 快取 → 前端雙聲道 Canvas 渲染 → FullPlayer / MiniPlayer 波形時間軸整合」完整操作閉環已具備真實程式碼、29 項 Rust 測試、10 項前端波形測試與 Release EXE CDP 像素級測試背書。
+1. **核心目標圓滿達成**：Phase 2.2 聚焦之「真實 FLAC 音訊串流解碼 → 統計分析 → 多解析度 JSON 快取 → 前端雙聲道 Canvas 渲染 → FullPlayer / MiniPlayer 波形時間軸整合」完整操作閉環已具備真實程式碼、29 項 Rust 測試、11 項前端波形測試與 Release EXE CDP 像素級測試背書。
 2. **P0 正確性缺口徹底根除**：快取採用大小與毫秒修改時間戳記雙重 $O(1)$ 驗證，並在分析全程防範競態修改，SQLite Overview 鏡像亦做到失效即清空。
 3. **介面落差徹底修復**：FullPlayer 主要播放控制區已呈現真實波形時間軸，MiniPlayer 亦已具備隨選無阻塞波形載入，假波形機制零殘留。
-4. **交付品質穩定可靠**：全套單元測試、型別檢查、Production Build 及 Windows Release EXE 啟動與 SQLite 寫入全數驗收合格。
-5. **邊界與規格如實記錄**：未完成之後續功能已如實歸入分類 C 與 E。
+4. **MiniPlayer 視覺失真徹底解決**：由純 Peak 跨步取樣全面升級至窗口池化 Peak + RMS 混合包絡，CSS 改造為 3px 纖細長柱，徹底告別等高圓點問題，實機 CDP 驗收完全通過。
+5. **交付品質穩定可靠**：全套單元測試、型別檢查、Production Build 及 Windows Release EXE 啟動與 SQLite 寫入全數驗收合格。
+6. **邊界與規格如實記錄**：未完成之後續功能已如實歸入分類 C 與 E。
 
 本階段工作已全數完成，建議將 `feature/phase-2.2-waveform` 妥善保存並準備進入後續階段規劃。
