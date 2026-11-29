@@ -26,6 +26,7 @@ import { useAudio } from '../../context/AudioContext';
 import { Language, translations } from '../../i18n';
 import { Track } from '../../types';
 import { WaveformView } from './WaveformView';
+import { WaveformSeekBar } from './WaveformSeekBar';
 
 interface FullPlayerProps {
   lang: Language;
@@ -401,15 +402,7 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
             {formatTime(currentTime)}
           </span>
           <div className="relative flex-1">
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="0.1"
-              value={progressPercent || 0}
-              onChange={(e) => seek((parseFloat(e.target.value) / 100) * duration)}
-              className="w-full h-2 accent-indigo-500 bg-slate-800 rounded-lg cursor-pointer"
-            />
+            <WaveformSeekBar track={currentTrack} height={36} />
           </div>
           <span className="text-xs font-mono text-slate-400 w-12">
             {formatTime(duration)}

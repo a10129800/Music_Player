@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Play,
   Pause,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useAudio } from '../../context/AudioContext';
 import { Language, translations } from '../../i18n';
+import { WaveformMultiRes, StereoWaveform } from '../../types';
 
 interface MiniPlayerProps {
   lang: Language;
@@ -84,29 +86,71 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     setPlaybackRate(nextSpeed);
   };
 
-  // Parse real waveform data if available (e.g. from SQLite waveform_data cache)
-  const waveformPeaks: number[] = React.useMemo(() => {
-    if (currentTrack?.waveform_data) {
+  const [overviewData, setOverviewData] = useState<StereoWaveform | null>(null);
+
+  // Non-blocking on-demand waveform analysis & strict clearing on track switch
+  useEffect(() => {
+    // Strictly clear stale waveforms when switching tracks
+    setOverviewData(null);
+
+    if (!currentTrack) return;
+
+    const isFlac =
+      currentTrack.format?.toUpperCase() === 'FLAC' ||
+      currentTrack.file_path?.toLowerCase().endsWith('.flac');
+
+    if (!isFlac) return;
+
+    // Fast path: if currentTrack already has cached waveform_data
+    if (currentTrack.waveform_data) {
       try {
         const parsed = JSON.parse(currentTrack.waveform_data);
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
-        if (parsed?.left?.buckets && Array.isArray(parsed.left.buckets)) {
-          const buckets = parsed.left.buckets;
-          const step = Math.max(1, Math.floor(buckets.length / 48));
-          const sampled: number[] = [];
-          for (let i = 0; i < buckets.length && sampled.length < 48; i += step) {
-            sampled.push(buckets[i]?.peak ?? 0);
-          }
-          return sampled;
+        if (parsed?.left?.buckets) {
+          setOverviewData(parsed);
+          return;
         }
       } catch {
-        // invalid JSON
+        // Fall back to IPC fetch
       }
     }
+
+    let isMounted = true;
+    const trackId = currentTrack.id;
+
+    // Non-blocking background fetch (deduplicated via backend cache)
+    invoke<WaveformMultiRes>('get_flac_waveform_cmd', {
+      trackId,
+      resolution: 'overview',
+    })
+      .then((res) => {
+        if (isMounted) {
+          setOverviewData(res.overview);
+        }
+      })
+      .catch((err) => {
+        console.warn('MiniPlayer waveform fetch error:', err);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [currentTrack?.id]);
+
+  // Sample 48 bars for MiniPlayer scrub preview from real decoded waveform
+  const waveformPeaks: number[] = useMemo(() => {
+    if (overviewData?.left?.buckets && Array.isArray(overviewData.left.buckets)) {
+      const buckets = overviewData.left.buckets;
+      const step = Math.max(1, Math.floor(buckets.length / 48));
+      const sampled: number[] = [];
+      for (let i = 0; i < buckets.length && sampled.length < 48; i += step) {
+        const leftPeak = buckets[i]?.peak ?? 0;
+        const rightPeak = overviewData.right?.buckets?.[i]?.peak ?? leftPeak;
+        sampled.push(Math.max(leftPeak, rightPeak));
+      }
+      return sampled;
+    }
     return [];
-  }, [currentTrack]);
+  }, [overviewData]);
 
   return (
     <footer className="relative flex flex-col bg-slate-950/95 border-t border-slate-800/80 px-6 py-3 shrink-0 shadow-2xl z-30 select-none">
@@ -118,9 +162,21 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
 
         {/* Waveform Visualization + Slider overlay */}
         <div className="relative flex-1 h-6 flex items-center cursor-pointer">
+          {/* Fallback Progress Track (visible when no waveform peaks) */}
+          {waveformPeaks.length === 0 && (
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full transition-all duration-75"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Mini Waveform preview */}
           {waveformPeaks.length > 0 && (
-            <div className="absolute inset-0 flex items-center gap-[2px] opacity-40 group-hover:opacity-60 transition">
+            <div className="absolute inset-0 flex items-center gap-[2px] opacity-50 group-hover:opacity-80 transition">
               {waveformPeaks.slice(0, 48).map((peak, idx) => {
                 const isPast = (idx / Math.min(48, waveformPeaks.length)) * 100 <= progressPercent;
                 return (
