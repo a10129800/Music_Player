@@ -1,0 +1,37 @@
+[package]
+name = "music-studio-manager"
+version = "1.0.0"
+description = "Music Studio Manager - Professional Windows Audio & Material Management"
+authors = ["Music Studio Manager Team"]
+edition = "2024"
+
+[lib]
+name = "music_studio_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.33", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+walkdir = "2.5"
+lofty = "0.21"
+cpal = "0.15"
+symphonia = { version = "0.5", default-features = false, features = ["all-codecs", "all-formats"] }
+base64 = "0.22"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
