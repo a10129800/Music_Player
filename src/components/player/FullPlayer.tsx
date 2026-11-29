@@ -25,6 +25,7 @@ import {
 import { useAudio } from '../../context/AudioContext';
 import { Language, translations } from '../../i18n';
 import { Track } from '../../types';
+import { WaveformView } from './WaveformView';
 
 interface FullPlayerProps {
   lang: Language;
@@ -226,24 +227,8 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
           {/* Tab Content */}
           <div className="flex-1 overflow-y-auto py-4 custom-scrollbar">
             {activeTab === 'visualizer' && (
-              <div className="h-full flex flex-col items-center justify-center gap-6">
-                <div className="flex items-end justify-center gap-1.5 h-44 w-full px-6">
-                  {Array.from({ length: 36 }).map((_, i) => {
-                    const activeHeight = isPlaying
-                      ? 20 + Math.sin(i * 0.5 + currentTime * 3) * 35 + Math.cos(i * 0.2) * 20
-                      : 10;
-                    return (
-                      <div
-                        key={i}
-                        className="flex-1 rounded-full bg-gradient-to-t from-indigo-600 via-purple-500 to-pink-500 transition-all duration-75"
-                        style={{ height: `${Math.max(8, activeHeight)}%` }}
-                      />
-                    );
-                  })}
-                </div>
-                <p className="text-xs text-slate-500 font-mono">
-                  Real-time DSP Waveform Rendering • Web Audio Output
-                </p>
+              <div className="h-full flex flex-col justify-center px-4">
+                <WaveformView track={currentTrack} />
               </div>
             )}
 

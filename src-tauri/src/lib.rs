@@ -68,7 +68,9 @@ pub fn run() {
             read_audio_file_base64,
             get_backup_records_cmd,
             create_backup_cmd,
-            restore_backup_cmd
+            restore_backup_cmd,
+            get_flac_waveform_cmd,
+            reanalyze_flac_waveform_cmd
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

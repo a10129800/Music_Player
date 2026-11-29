@@ -84,16 +84,28 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     setPlaybackRate(nextSpeed);
   };
 
-  // Parse waveform data or generate fallback bars
+  // Parse real waveform data if available (e.g. from SQLite waveform_data cache)
   const waveformPeaks: number[] = React.useMemo(() => {
     if (currentTrack?.waveform_data) {
       try {
-        return JSON.parse(currentTrack.waveform_data);
+        const parsed = JSON.parse(currentTrack.waveform_data);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+        if (parsed?.left?.buckets && Array.isArray(parsed.left.buckets)) {
+          const buckets = parsed.left.buckets;
+          const step = Math.max(1, Math.floor(buckets.length / 48));
+          const sampled: number[] = [];
+          for (let i = 0; i < buckets.length && sampled.length < 48; i += step) {
+            sampled.push(buckets[i]?.peak ?? 0);
+          }
+          return sampled;
+        }
       } catch {
-        // fallback
+        // invalid JSON
       }
     }
-    return Array.from({ length: 48 }, (_, i) => 0.2 + (Math.sin(i * 0.4) * 0.3 + 0.3));
+    return [];
   }, [currentTrack]);
 
   return (
@@ -107,22 +119,24 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
         {/* Waveform Visualization + Slider overlay */}
         <div className="relative flex-1 h-6 flex items-center cursor-pointer">
           {/* Mini Waveform preview */}
-          <div className="absolute inset-0 flex items-center gap-[2px] opacity-40 group-hover:opacity-60 transition">
-            {waveformPeaks.slice(0, 48).map((peak, idx) => {
-              const isPast = (idx / 48) * 100 <= progressPercent;
-              return (
-                <div
-                  key={idx}
-                  className={`flex-1 rounded-full transition-all ${
-                    isPast
-                      ? 'bg-gradient-to-t from-indigo-500 to-purple-400'
-                      : 'bg-slate-700'
-                  }`}
-                  style={{ height: `${Math.max(15, peak * 100)}%` }}
-                />
-              );
-            })}
-          </div>
+          {waveformPeaks.length > 0 && (
+            <div className="absolute inset-0 flex items-center gap-[2px] opacity-40 group-hover:opacity-60 transition">
+              {waveformPeaks.slice(0, 48).map((peak, idx) => {
+                const isPast = (idx / Math.min(48, waveformPeaks.length)) * 100 <= progressPercent;
+                return (
+                  <div
+                    key={idx}
+                    className={`flex-1 rounded-full transition-all ${
+                      isPast
+                        ? 'bg-gradient-to-t from-indigo-500 to-purple-400'
+                        : 'bg-slate-700'
+                    }`}
+                    style={{ height: `${Math.max(15, peak * 100)}%` }}
+                  />
+                );
+              })}
+            </div>
+          )}
 
           {/* A-B loop indicators */}
           {abLoop.a !== null && duration > 0 && (

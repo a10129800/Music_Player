@@ -1,3 +1,6 @@
+pub mod flac;
+pub mod waveform;
+
 use cpal::traits::{DeviceTrait, HostTrait};
 use crate::models::{AudioDeviceInfo, FormatCapability};
 

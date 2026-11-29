@@ -4,6 +4,9 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::audio::{get_audio_devices, get_format_capabilities};
+use crate::audio::waveform::{
+    analyze_flac_waveform, WaveformCacheManager, WaveformMultiRes,
+};
 use crate::db::Database;
 use crate::metadata::{safe_write_back, calculate_sha256};
 use crate::models::*;
@@ -431,4 +434,90 @@ pub fn restore_backup_cmd(
     fs::copy(src, &state.db.db_path).map_err(|e| format!("Failed to restore database: {}", e))?;
 
     Ok("Restore completed successfully".to_string())
+}
+
+#[tauri::command]
+pub fn get_flac_waveform_cmd(
+    state: State<AppState>,
+    track_id: String,
+    resolution: Option<String>,
+) -> Result<WaveformMultiRes, String> {
+    let _ = resolution;
+    let track = state.db
+        .get_track_by_id(&track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Track not found: {}", track_id))?;
+
+    if track.format.to_uppercase() != "FLAC" && !track.file_path.to_lowercase().ends_with(".flac") {
+        return Err(format!(
+            "Unsupported format '{}'. Real waveform analysis currently only supports FLAC format.",
+            track.format
+        ));
+    }
+
+    let audio_path = Path::new(&track.file_path);
+    if !audio_path.exists() {
+        return Err(format!("Audio file not found at: {}", track.file_path));
+    }
+
+    let cache_mgr = WaveformCacheManager::new(&state.app_data_dir);
+    if let Some(cached) = cache_mgr.load_cached(&track.id, audio_path, &track.sha256) {
+        return Ok(cached);
+    }
+
+    // Cache miss or invalidated: decode and analyze streaming
+    let waveform_res = analyze_flac_waveform(audio_path, &track.sha256)
+        .map_err(|e| format!("FLAC waveform analysis failed: {}", e))?;
+
+    // Atomic cache write
+    if let Err(e) = cache_mgr.save_cached(&track.id, &waveform_res) {
+        eprintln!("Warning: Failed to save waveform cache: {}", e);
+    }
+
+    // Sync overview to SQLite waveform_data column for quick indexing
+    if let Ok(overview_json) = serde_json::to_string(&waveform_res.overview) {
+        let _ = state.db.update_track_waveform(&track.id, Some(&overview_json));
+    }
+
+    Ok(waveform_res)
+}
+
+#[tauri::command]
+pub fn reanalyze_flac_waveform_cmd(
+    state: State<AppState>,
+    track_id: String,
+) -> Result<WaveformMultiRes, String> {
+    let track = state.db
+        .get_track_by_id(&track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Track not found: {}", track_id))?;
+
+    if track.format.to_uppercase() != "FLAC" && !track.file_path.to_lowercase().ends_with(".flac") {
+        return Err(format!(
+            "Unsupported format '{}'. Real waveform analysis currently only supports FLAC format.",
+            track.format
+        ));
+    }
+
+    let audio_path = Path::new(&track.file_path);
+    if !audio_path.exists() {
+        return Err(format!("Audio file not found at: {}", track.file_path));
+    }
+
+    let cache_mgr = WaveformCacheManager::new(&state.app_data_dir);
+    // Explicitly invalidate existing cache
+    cache_mgr.remove_cache(&track.id);
+
+    let waveform_res = analyze_flac_waveform(audio_path, &track.sha256)
+        .map_err(|e| format!("FLAC waveform re-analysis failed: {}", e))?;
+
+    if let Err(e) = cache_mgr.save_cached(&track.id, &waveform_res) {
+        eprintln!("Warning: Failed to save waveform cache: {}", e);
+    }
+
+    if let Ok(overview_json) = serde_json::to_string(&waveform_res.overview) {
+        let _ = state.db.update_track_waveform(&track.id, Some(&overview_json));
+    }
+
+    Ok(waveform_res)
 }

@@ -534,6 +534,93 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_track_by_id(&self, id: &str) -> Result<Option<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let query = "SELECT t.id, t.title, t.artist, t.album, t.duration_ms, t.file_path, t.file_size,
+                    t.sha256, t.format, t.sample_rate, t.bit_depth, t.channels, t.bitrate,
+                    t.material_type, t.source, t.license_type, t.license_url, t.license_proof,
+                    t.ai_tool, t.ai_prompt, t.ai_date, t.rating, t.notes, t.status,
+                    t.primary_version_id, t.waveform_data, t.cover_path, t.lyrics,
+                    t.play_count, t.last_played_at, t.created_at, t.updated_at,
+                    CASE WHEN f.track_id IS NOT NULL THEN 1 ELSE 0 END as is_fav
+             FROM tracks t
+             LEFT JOIN favorites f ON t.id = f.track_id
+             WHERE t.id = ?1";
+        let mut stmt = conn.prepare(query)?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let is_fav_val: i32 = row.get(32)?;
+            let mut track = Track {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                artist: row.get(2)?,
+                album: row.get(3)?,
+                duration_ms: row.get(4)?,
+                file_path: row.get(5)?,
+                file_size: row.get(6)?,
+                sha256: row.get(7)?,
+                format: row.get(8)?,
+                sample_rate: row.get(9)?,
+                bit_depth: row.get(10)?,
+                channels: row.get(11)?,
+                bitrate: row.get(12)?,
+                material_type: row.get(13)?,
+                source: row.get(14)?,
+                license_type: row.get(15)?,
+                license_url: row.get(16)?,
+                license_proof: row.get(17)?,
+                ai_tool: row.get(18)?,
+                ai_prompt: row.get(19)?,
+                ai_date: row.get(20)?,
+                rating: row.get(21)?,
+                notes: row.get(22)?,
+                status: row.get(23)?,
+                primary_version_id: row.get(24)?,
+                waveform_data: row.get(25)?,
+                cover_path: row.get(26)?,
+                lyrics: row.get(27)?,
+                play_count: row.get(28)?,
+                last_played_at: row.get(29)?,
+                created_at: row.get(30)?,
+                updated_at: row.get(31)?,
+                tags: Vec::new(),
+                is_favorite: is_fav_val == 1,
+            };
+            let mut tag_stmt = conn.prepare(
+                "SELECT t.id, t.name, t.category, t.color, t.created_at
+                 FROM track_tags tt
+                 JOIN tags t ON tt.tag_id = t.id
+                 WHERE tt.track_id = ?1
+                 ORDER BY t.category, t.name",
+            )?;
+            let tag_rows = tag_stmt.query_map(params![id], |r| {
+                Ok(Tag {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    category: r.get(2)?,
+                    color: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            for tag in tag_rows {
+                track.tags.push(tag?);
+            }
+            Ok(Some(track))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_track_waveform(&self, id: &str, waveform_data: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Local::now().to_rfc3339();
+        conn.execute(
+            "UPDATE tracks SET waveform_data = ?1, updated_at = ?2 WHERE id = ?3",
+            params![waveform_data, now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_track(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         // Notice: Only deletes record from DB, does NOT delete physical file!

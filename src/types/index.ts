@@ -169,3 +169,37 @@ export interface EQBand {
   freq: number;
   gain: number; // -12dB to +12dB
 }
+
+export interface WaveformBucket {
+  min: number;
+  max: number;
+  peak: number;
+  rms: number;
+}
+
+export interface ChannelWaveform {
+  buckets: WaveformBucket[];
+}
+
+export interface StereoWaveform {
+  left: ChannelWaveform;
+  right: ChannelWaveform;
+}
+
+export interface WaveformMetadata {
+  channels: number;
+  sample_rate: number;
+  total_samples: number;
+  duration_ms: number;
+  format_version: number;
+  file_sha256: string;
+  file_size: number;
+  analyzed_at: string;
+}
+
+export interface WaveformMultiRes {
+  metadata: WaveformMetadata;
+  overview: StereoWaveform;
+  medium: StereoWaveform;
+  detail: StereoWaveform;
+}

@@ -2,6 +2,14 @@
 mod tests {
     use std::fs;
     use crate::audio::get_format_capabilities;
+    use crate::audio::flac::{
+        create_synthetic_stereo_flac, decode_flac_streaming, probe_flac_info, FlacDecodeError,
+    };
+    use crate::audio::waveform::{
+        analyze_flac_waveform, WaveformBucket, WaveformCacheManager,
+        OVERVIEW_BUCKET_COUNT, MEDIUM_BUCKET_COUNT, DETAIL_BUCKET_COUNT,
+        WAVEFORM_CACHE_VERSION,
+    };
     use crate::db::Database;
     use crate::metadata::calculate_sha256;
     use crate::models::*;
@@ -494,6 +502,197 @@ mod tests {
         assert_eq!(current_tracks.len(), 1, "Database must only contain original track");
         assert_eq!(current_tracks[0].id, "existing_1");
         assert!(!current_tracks.iter().any(|t| t.id == "corrupted_1"));
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    // =========================================================
+    // Phase 2.2: FLAC PCM Decoding & Waveform Analysis Tests
+    // =========================================================
+
+    #[test]
+    fn test_11_flac_probe_synthetic_stream() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t11_flac_probe");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("synthetic_probe.flac");
+
+        // 5 frames * 192 samples = 960 samples
+        create_synthetic_stereo_flac(&flac_path, 5).expect("Failed to create synthetic flac");
+        assert!(flac_path.exists());
+
+        let info = probe_flac_info(&flac_path).expect("Failed to probe FLAC file");
+        assert_eq!(info.channels, 2, "Probed FLAC must have 2 channels");
+        assert_eq!(info.sample_rate, 44100, "Probed sample rate must be 44100");
+        assert_eq!(info.bits_per_sample, Some(16), "Probed bits per sample must be 16");
+        assert_eq!(info.total_samples, Some(960), "Total samples must be 960");
+        assert!(info.duration_seconds.unwrap_or(0.0) > 0.0, "Duration must be positive");
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_12_flac_streaming_decode_and_stereo_separation() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t12_flac_decode");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("synthetic_decode.flac");
+
+        // 10 frames * 192 samples = 1920 samples
+        create_synthetic_stereo_flac(&flac_path, 10).expect("Failed to create synthetic flac");
+
+        let mut all_left = Vec::new();
+        let mut all_right = Vec::new();
+
+        let decoded_info = decode_flac_streaming(&flac_path, |left_chunk, right_chunk, channels| {
+            assert_eq!(channels, 2);
+            assert_eq!(left_chunk.len(), right_chunk.len());
+            all_left.extend_from_slice(left_chunk);
+            all_right.extend_from_slice(right_chunk);
+            true
+        }).expect("Streaming decode failed");
+
+        assert_eq!(decoded_info.total_samples, Some(1920));
+        assert_eq!(all_left.len(), 1920);
+        assert_eq!(all_right.len(), 1920);
+
+        // Verify bounds: normalized [-1.0, 1.0]
+        for &s in all_left.iter().chain(all_right.iter()) {
+            assert!(s >= -1.0 && s <= 1.0, "Sample {} out of normalized range", s);
+        }
+
+        // Verify Stereo Separation: Left (440Hz) and Right (880Hz) must NOT be identical
+        let mut diff_sum: f32 = 0.0;
+        for (&l, &r) in all_left.iter().zip(all_right.iter()) {
+            diff_sum += (l - r).abs();
+        }
+        assert!(diff_sum > 10.0, "Left and Right channel samples must be distinct (stereo separation verified), diff_sum = {}", diff_sum);
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_13_waveform_bucket_calculations() {
+        // Manually test min/max/peak/rms formulas on known samples
+        let samples: [f32; 4] = [-0.6, 0.4, 0.8, -0.2];
+        let mut min = samples[0];
+        let mut max = samples[0];
+        let mut sum_sq = 0.0f64;
+
+        for &s in &samples {
+            if s < min { min = s; }
+            if s > max { max = s; }
+            sum_sq += (s as f64) * (s as f64);
+        }
+
+        let peak = min.abs().max(max.abs());
+        let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+
+        let bucket = WaveformBucket {
+            min: (min * 10000.0).round() / 10000.0,
+            max: (max * 10000.0).round() / 10000.0,
+            peak: (peak * 10000.0).round() / 10000.0,
+            rms: (rms * 10000.0).round() / 10000.0,
+        };
+
+        assert_eq!(bucket.min, -0.6);
+        assert_eq!(bucket.max, 0.8);
+        assert_eq!(bucket.peak, 0.8);
+        // sqrt((0.36 + 0.16 + 0.64 + 0.04) / 4) = sqrt(1.2 / 4) = sqrt(0.3) ≈ 0.5477
+        assert!((bucket.rms - 0.5477).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_14_waveform_multi_resolution_generation() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t14_multi_res");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("synthetic_multires.flac");
+
+        create_synthetic_stereo_flac(&flac_path, 20).unwrap();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).expect("Waveform analysis failed");
+
+        // Verify resolution bucket counts
+        assert_eq!(multi_res.overview.left.buckets.len(), OVERVIEW_BUCKET_COUNT);
+        assert_eq!(multi_res.overview.right.buckets.len(), OVERVIEW_BUCKET_COUNT);
+        assert_eq!(multi_res.medium.left.buckets.len(), MEDIUM_BUCKET_COUNT);
+        assert_eq!(multi_res.medium.right.buckets.len(), MEDIUM_BUCKET_COUNT);
+        assert_eq!(multi_res.detail.left.buckets.len(), DETAIL_BUCKET_COUNT);
+        assert_eq!(multi_res.detail.right.buckets.len(), DETAIL_BUCKET_COUNT);
+
+        // Verify metadata
+        assert_eq!(multi_res.metadata.channels, 2);
+        assert_eq!(multi_res.metadata.sample_rate, 44100);
+        assert_eq!(multi_res.metadata.format_version, WAVEFORM_CACHE_VERSION);
+        assert_eq!(multi_res.metadata.file_sha256, sha256);
+        assert!(multi_res.metadata.duration_ms > 0);
+        assert!(multi_res.metadata.file_size > 0);
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_15_waveform_cache_lifecycle_and_invalidation() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t15_cache_lifecycle");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("synthetic_cache.flac");
+
+        create_synthetic_stereo_flac(&flac_path, 15).unwrap();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+        let track_id = "test_flac_track_001";
+
+        let cache_mgr = WaveformCacheManager::new(&temp_dir);
+
+        // 1. Initial state: no cache exists
+        assert!(!cache_mgr.is_cache_valid(track_id, &flac_path, &sha256));
+        assert!(cache_mgr.load_cached(track_id, &flac_path, &sha256).is_none());
+
+        // 2. Generate and save cache atomically
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).unwrap();
+        let saved_path = cache_mgr.save_cached(track_id, &multi_res).expect("Failed to save cache");
+        assert!(saved_path.exists());
+
+        // 3. Cache hit verification
+        assert!(cache_mgr.is_cache_valid(track_id, &flac_path, &sha256));
+        let loaded = cache_mgr.load_cached(track_id, &flac_path, &sha256).expect("Cache load failed");
+        assert_eq!(loaded.overview.left.buckets.len(), OVERVIEW_BUCKET_COUNT);
+        assert_eq!(loaded.metadata.file_sha256, sha256);
+
+        // 4. Invalidation: Hash mismatch
+        assert!(!cache_mgr.is_cache_valid(track_id, &flac_path, "modified_sha256_hash"));
+
+        // 5. Invalidation: Corrupted cache recovery
+        fs::write(&saved_path, b"{ corrupted invalid json content }").unwrap();
+        assert!(!cache_mgr.is_cache_valid(track_id, &flac_path, &sha256), "Corrupted cache must be detected as invalid");
+        assert!(cache_mgr.load_cached(track_id, &flac_path, &sha256).is_none(), "Corrupted cache must return None");
+
+        // 6. Removal
+        cache_mgr.remove_cache(track_id);
+        assert!(!saved_path.exists());
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_16_flac_non_flac_and_missing_file_safety() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t16_safety");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Missing file: must return FileNotFound error, no panic
+        let non_existent = temp_dir.join("ghost_file.flac");
+        let probe_res = probe_flac_info(&non_existent);
+        assert!(matches!(probe_res, Err(FlacDecodeError::FileNotFound(_))));
+
+        // 2. Non-FLAC file: dummy text file must fail gracefully
+        let dummy_txt = temp_dir.join("fake_flac.flac");
+        fs::write(&dummy_txt, b"This is not a real FLAC audio file! Just plain text.").unwrap();
+
+        let probe_fake = probe_flac_info(&dummy_txt);
+        assert!(probe_fake.is_err(), "Non-FLAC file must return an error");
+
         fs::remove_dir_all(temp_dir).ok();
     }
 }
