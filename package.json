@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "node scripts/test-frontend-load.mjs && node scripts/verify-ipc-integrity.mjs",
+    "test:load": "node scripts/test-frontend-load.mjs",
+    "verify:ipc": "node scripts/verify-ipc-integrity.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

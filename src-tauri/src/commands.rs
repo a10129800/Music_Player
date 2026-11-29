@@ -176,6 +176,16 @@ pub fn scan_folder_cmd(
 }
 
 #[tauri::command]
+pub fn get_scan_folders(state: State<AppState>) -> Result<Vec<ScanFolder>, String> {
+    state.db.get_scan_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_scan_folder(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.delete_scan_folder(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn verify_integrity_cmd(state: State<AppState>) -> Result<serde_json::Value, String> {
     let (intact, missing, modified) = verify_library_integrity(&state.db)?;
     Ok(serde_json::json!({

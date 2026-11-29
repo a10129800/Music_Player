@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 
@@ -53,6 +53,9 @@ export function App() {
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
+  const [trackLoadError, setTrackLoadError] = useState<string | null>(null);
+  const [isTrackLoading, setIsTrackLoading] = useState(false);
+  const searchRequestIdRef = useRef(0);
 
   // Modals state
   const [detailTrack, setDetailTrack] = useState<Track | null>(null);
@@ -67,39 +70,71 @@ export function App() {
   } | null>(null);
   const [isScanning, setIsScanning] = useState(false);
 
-  // Load all initial data from SQLite via Tauri
-  const loadData = async () => {
-    try {
-      const [tList, tgList, pList, wsList, sfList, bkList, st] = await Promise.all([
-        invoke<Track[]>('get_tracks', {
-          keyword: searchQuery.trim() || null,
-        }),
-        invoke<Tag[]>('get_tags_cmd'),
-        invoke<Playlist[]>('get_playlists_cmd'),
-        invoke<WorkspaceConfig[]>('get_workspaces_cmd'),
-        invoke<ScanFolder[]>('get_scan_folders'),
-        invoke<BackupRecord[]>('get_backup_records_cmd'),
-        invoke<LibraryStats>('get_library_stats'),
-      ]);
+  // Load all data from SQLite via Tauri with strict fault isolation
+  const loadData = async (overrideQuery?: string) => {
+    const query = overrideQuery !== undefined ? overrideQuery : searchQuery;
+    const currentReqId = ++searchRequestIdRef.current;
 
-      setTracks(tList);
-      setTags(tgList);
-      setPlaylists(pList);
-      setWorkspaces(wsList);
-      if (wsList.length > 0 && !currentWorkspace) {
-        const def = wsList.find((w) => w.is_default) || wsList[0];
-        setCurrentWorkspace(def.id);
-      }
-      setScanFolders(sfList);
-      setBackupRecords(bkList);
-      setStats(st);
-    } catch (e) {
-      console.error('Failed to load initial data:', e);
-    }
+    // 1. Independent Core Track Loading
+    setIsTrackLoading(true);
+    setTrackLoadError(null);
+    invoke<Track[]>('get_tracks', {
+      keyword: query.trim() || null,
+    })
+      .then((tList) => {
+        // Prevent stale search response from overwriting newer query
+        if (currentReqId === searchRequestIdRef.current) {
+          setTracks(tList);
+          setTrackLoadError(null);
+        }
+      })
+      .catch((err) => {
+        if (currentReqId === searchRequestIdRef.current) {
+          const errMsg = String(err);
+          console.error('[IPC Error] get_tracks failed:', errMsg);
+          setTrackLoadError(`音樂庫曲目載入失敗 (get_tracks): ${errMsg}`);
+        }
+      })
+      .finally(() => {
+        if (currentReqId === searchRequestIdRef.current) {
+          setIsTrackLoading(false);
+        }
+      });
+
+    // 2. Independent Secondary Data Loaders (Each isolated, failure of one does not block others)
+    invoke<Tag[]>('get_tags_cmd')
+      .then((tgList) => setTags(tgList))
+      .catch((err) => console.error('[IPC Error] get_tags_cmd failed:', err));
+
+    invoke<Playlist[]>('get_playlists_cmd')
+      .then((pList) => setPlaylists(pList))
+      .catch((err) => console.error('[IPC Error] get_playlists_cmd failed:', err));
+
+    invoke<WorkspaceConfig[]>('get_workspaces_cmd')
+      .then((wsList) => {
+        setWorkspaces(wsList);
+        if (wsList.length > 0 && !currentWorkspace) {
+          const def = wsList.find((w) => w.is_default) || wsList[0];
+          setCurrentWorkspace(def.id);
+        }
+      })
+      .catch((err) => console.error('[IPC Error] get_workspaces_cmd failed:', err));
+
+    invoke<ScanFolder[]>('get_scan_folders')
+      .then((sfList) => setScanFolders(sfList))
+      .catch((err) => console.error('[IPC Error] get_scan_folders failed:', err));
+
+    invoke<BackupRecord[]>('get_backup_records_cmd')
+      .then((bkList) => setBackupRecords(bkList))
+      .catch((err) => console.error('[IPC Error] get_backup_records_cmd failed:', err));
+
+    invoke<LibraryStats>('get_library_stats')
+      .then((st) => setStats(st))
+      .catch((err) => console.error('[IPC Error] get_library_stats failed:', err));
   };
 
   useEffect(() => {
-    loadData();
+    loadData(searchQuery);
   }, [searchQuery]);
 
   // Favorites toggle
@@ -404,6 +439,8 @@ export function App() {
                 onAddToPlaylist={handleAddToPlaylist}
                 onCreateAndAddPlaylist={handleCreateAndAddPlaylist}
                 lang={lang}
+                trackLoadError={trackLoadError}
+                onRetry={() => loadData()}
               />
             )}
             {currentView === 'folders' && (

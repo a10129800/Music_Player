@@ -44,6 +44,8 @@ pub fn run() {
             preview_write_back,
             execute_write_back,
             scan_folder_cmd,
+            get_scan_folders,
+            delete_scan_folder,
             verify_integrity_cmd,
             get_library_stats,
             get_tags_cmd,

@@ -34,6 +34,8 @@ interface AllMusicViewProps {
   onAddToPlaylist: (playlistId: string, trackIds: string[]) => Promise<number>;
   onCreateAndAddPlaylist: (name: string, desc: string | undefined, trackIds: string[]) => Promise<Playlist>;
   lang: Language;
+  trackLoadError?: string | null;
+  onRetry?: () => void;
 }
 
 export const AllMusicView: React.FC<AllMusicViewProps> = ({
@@ -47,6 +49,8 @@ export const AllMusicView: React.FC<AllMusicViewProps> = ({
   onAddToPlaylist,
   onCreateAndAddPlaylist,
   lang,
+  trackLoadError,
+  onRetry,
 }) => {
   const t = translations[lang];
   const { playTrack, currentTrack, isPlaying } = useAudio();
@@ -299,7 +303,21 @@ export const AllMusicView: React.FC<AllMusicViewProps> = ({
 
       {/* Main Content: Table or Grid */}
       <div className="flex-1 overflow-y-auto bg-slate-900/60 border border-slate-800/80 rounded-3xl custom-scrollbar">
-        {filteredTracks.length === 0 ? (
+        {trackLoadError ? (
+          <div className="flex flex-col items-center justify-center h-full p-12 text-rose-400 gap-3">
+            <AlertCircle className="w-10 h-10 text-rose-500" />
+            <p className="text-base font-semibold text-rose-300">音樂庫載入失敗</p>
+            <p className="text-xs text-rose-400/80 font-mono text-center max-w-md">{trackLoadError}</p>
+            {onRetry && (
+              <button
+                onClick={onRetry}
+                className="mt-2 px-4 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-xs font-semibold border border-rose-500/40 transition"
+              >
+                重試載入
+              </button>
+            )}
+          </div>
+        ) : filteredTracks.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full p-12 text-slate-500 gap-2">
             <Sparkles className="w-8 h-8 opacity-40" />
             <p className="text-sm font-medium">查無符合條件的音樂素材</p>

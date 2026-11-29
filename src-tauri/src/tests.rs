@@ -978,4 +978,55 @@ mod tests {
 
         fs::remove_dir_all(temp_dir).ok();
     }
+
+    #[test]
+    fn test_24_scan_folders_crud_and_ipc_calls() {
+        let (db, temp_dir) = get_test_db("t24_scan_folders");
+
+        // 1. Initial list should be empty
+        let initial_folders = db.get_scan_folders().unwrap();
+        assert!(initial_folders.is_empty(), "Initial scan_folders must be empty");
+
+        // 2. Add scan folder
+        let folder_path = temp_dir.join("music_dir");
+        fs::create_dir_all(&folder_path).unwrap();
+        let path_str = folder_path.to_str().unwrap();
+
+        let added = db.add_scan_folder(path_str, true).expect("add_scan_folder failed");
+        assert_eq!(added.folder_path, path_str);
+        assert!(added.is_recursive);
+        assert!(added.enabled);
+        assert!(!added.id.is_empty());
+
+        // 3. get_scan_folders returns the added folder
+        let folders = db.get_scan_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, added.id);
+        assert_eq!(folders[0].folder_path, path_str);
+
+        // 4. Add a second folder
+        let second_path = temp_dir.join("sfx_dir");
+        fs::create_dir_all(&second_path).unwrap();
+        let second_path_str = second_path.to_str().unwrap();
+        let added_second = db.add_scan_folder(second_path_str, false).unwrap();
+
+        let folders_after_two = db.get_scan_folders().unwrap();
+        assert_eq!(folders_after_two.len(), 2);
+
+        // 5. Delete scan folder
+        db.delete_scan_folder(&added.id).expect("delete_scan_folder failed");
+        let remaining = db.get_scan_folders().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, added_second.id);
+
+        // 6. Delete second folder
+        db.delete_scan_folder(&added_second.id).unwrap();
+        assert!(db.get_scan_folders().unwrap().is_empty());
+
+        // 7. Deleting non-existent ID is safe
+        let non_existent_result = db.delete_scan_folder("non-existent-uuid");
+        assert!(non_existent_result.is_ok(), "Deleting non-existent scan folder must be safe");
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
 }
