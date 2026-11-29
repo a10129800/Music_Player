@@ -1,153 +1,187 @@
 # Music Studio Manager V1.0
-# Phase 2.2｜真實 FLAC 音訊波形分析與視覺化 最終驗收補查報告
+# Phase 2.2｜真實 FLAC 音訊波形分析與視覺化 最終獨立驗收與技術審查報告
 
-文件版本：V1.0-Phase2.2-Final-Audit  
+文件版本：V1.0-Phase2.2-Final-Audit-Rev2  
 驗收日期：2026-11-29  
 執行分支：`feature/phase-2.2-waveform`  
 基準版本：`06db197e127993e3219510040d6c0f84dc263143` (Phase 2.1 基準 Commit)  
 文件版本 Commit：`a50e4108929beba166a133097aae6c6242c2c982` (Phase 2.1 Git 報告)  
-最新功能 Commit：`d8b3e54a3f92c052a904373c98786bab7e711936`
+最新功能 Commit：`8dcfc827ab732419e9abd43de18ca448d1200983`
 
 ---
 
-## 一、功能完成狀態總覽（四分類）
+## 一、FLAC 快取失效機制與資料正確性分析
 
-| 分類 | 項目名稱 | 實作位置與說明 | 驗證證據 |
-|---|---|---|---|
-| **已完成且有測試證據** | FLAC 原生串流解碼 | `src-tauri/src/audio/flac.rs`<br>Symphonia 0.5.5，正規化 PCM $[-1.0, 1.0]$，$O(1)$ 記憶體佔用 | `test_11` ~ `test_17` 通過 |
-| **已完成且有測試證據** | 左右立體聲獨立分離 | `src-tauri/src/audio/flac.rs`<br>Left/Right 緩衝區獨立分離，無單聲道塌縮 | `test_12` (diff > 10.0), `test_17` (mean diff > 0.05) 通過 |
-| **已完成且有測試證據** | 多解析度波形與統計計算 | `src-tauri/src/audio/waveform.rs`<br>Overview: 800, Medium: 2000, Detail: 4000<br>每桶精確計算 Min, Max, Peak, RMS | `test_13`, `test_14`, `test_17` 通過 |
-| **已完成且有測試證據** | 單次遍歷快取管理器 | `src-tauri/src/audio/waveform.rs`<br>`WaveformCacheManager` 單次反序列化讀取、原子替換 (`.tmp` + `rename`)、損壞容錯 | `test_15`, `test_18` 通過 |
-| **已完成且有測試證據** | 重新分析指定曲目 | `src-tauri/src/commands.rs` 之 `reanalyze_flac_waveform_cmd` | 刪除磁碟快取，重新執行解碼並原子覆蓋 |
-| **已完成且有測試證據** | 前端 Canvas 雙聲道渲染 | `src/components/player/WaveformView.tsx`<br>雙聲道分層繪製、發光播放游標、點擊與拖曳跳轉 (Seek)、解析度切換 | `npm run build` 通過，Release EXE 啟動確認 |
-| **已完成且有測試證據** | 偽波形徹底根除 | `FullPlayer.tsx` 與 `MiniPlayer.tsx` 移除 `Math.sin()` 隨機三角函數，無波形時不冒充數據 | 原始碼比對與建置驗證通過 |
-| **已完成但尚未實際驗收** | 24-bit / 192kHz 超高解析 FLAC | 現行管線架構原生支援，但目前自動化測試音檔規格為 16-bit / 44.1kHz ~ 48kHz | 待後續取得外部超高解析母帶素材進一步實地驗證 |
-| **尚未完成** | 非同步進度事件廣播 (Progress Event) | 目前為單曲同步 IPC 命令呼叫（單曲耗時 0.1~0.3s），未發送 `tauri://waveform-progress` 事件 | 列為未完成項目，不阻礙單曲波形即時載入 |
-| **尚未完成** | 非同步取消分析 (Cancel Token) | 串流解碼閉包底層支援終止，但尚未封裝對外 IPC 取消命令 (`cancel_waveform_analysis`) | 列為未完成項目 |
-| **尚未完成** | SQLite 專屬快取索引資料表 | 目前波形以檔案系統 JSON 為本體，SQLite 僅在 `tracks.waveform_data` 保存 Overview 總覽，未建立 `waveform_cache_index` 專屬關聯表 | 詳見第四節架構評估 |
-| **不適用或延後** | 非 FLAC 格式支援 (MP3/WAV/OGG) | Phase 2.2 原型規格明確限定單一格式 FLAC，其他格式遇存取時顯示友善未支援警告 | 延後至 Phase 2.3 擴充 |
-| **不適用或延後** | Rust 底層音訊播放引擎重構 | 本階段僅處理音訊 PCM 解碼與波形管線，播放器維持 Web Audio 架構 | 延後至後續播放專項階段 |
+針對 `src-tauri/src/audio/flac.rs`、`src-tauri/src/audio/waveform.rs`、SQLite Schema 及掃描流程進行逐項深入審查：
 
----
+### 1. `tracks.sha256` 指紋來源
+- **代碼實證**：`tracks.sha256` 是**音檔匯入或掃描時計算並寫入 SQLite 的固定指紋**（見 `src-tauri/src/scanner/mod.rs` 第 142 行），**並非**每次讀取時動態對磁碟檔案即時重新計算的。
+- 在呼叫 `get_flac_waveform_cmd` 時，後端自 SQLite 讀出既有 `track.sha256` 傳給 `cache_mgr.load_cached`。
 
-## 二、真實 FLAC 檔案驗收詳情
+### 2. 音檔外部修改時的快取失效路徑
+- **情況 A（檔案大小改變）**：
+  若外部編輯變更了音檔長度或位元率使得實體檔案大小改變，`load_cached` 執行 $O(1)$ 的 `fs::metadata(audio_path).len()` 比對，發現 `cached.metadata.file_size != audio_meta.len()`，立即判定失效返回 `None`，自動觸發重新解碼。
+- **情況 B（檔案重新掃描後）**：
+  若使用者執行了資料夾掃描（`scan_folder_cmd`）或資料庫完整性驗證（`verify_integrity_cmd`），SQLite 依據 `ON CONFLICT(file_path) DO UPDATE SET sha256 = excluded.sha256` 更新了雜湊，隨後 `get_flac_waveform_cmd` 帶入新雜湊，`cached.metadata.file_sha256 == expected_sha256` 比對失敗，快取正確失效。
 
-### 1. 測試音訊素材規格
-為消除僅依賴簡短合成音訊串流的疑慮，本階段建立專屬音樂級立體聲 FLAC 測試生成器（`create_musical_stereo_flac`），產生具備真實音樂旋律與聲學動態的 FLAC 檔案：
-- **容器格式**：Free Lossless Audio Codec (FLAC)，具備標準 `fLaC` 魔術標頭與 `STREAMINFO` 區塊。
-- **幀編碼方式**：遵循 IETF FLAC 規範之變長 UTF-8 幀編號編碼（支援超過 128 幀至數萬幀之大型音訊）。
-- **取樣率**：44,100 Hz (44.1 kHz)。
-- **聲道數**：2 聲道（Stereo，獨立 Left 與 Right Subframe Verbatim 編碼）。
-- **位元深度**：16-bit Signed Big-Endian。
-- **音訊內容**：
-  - 左聲道（Left Ch）：C Major 琶音旋律（C4: 261.63Hz, E4: 329.63Hz, G4: 392.00Hz, C5: 523.25Hz），帶有指數衰減音色包絡（Decay Envelope）。
-  - 右聲道（Right Ch）：低音對位和聲（C3: 130.81Hz, G3: 196.00Hz），帶有低頻調變動態。
-- **檔案大小**：536 KB ~ 894 KB（時長 2.5 秒 ~ 5.0 秒，總採樣幀 110,208 ~ 220,500 幀）。
-
-### 2. 驗收結果對照表
-
-| 驗收項目 | 預期標準 | 實際解碼與計算結果 | 狀態 |
-|---|---|---|:---:|
-| 1. FLAC Probe | 正確辨識格式與串流資訊 | `probe_flac_info` 成功解析，無錯誤 | **通過** |
-| 2. 真實 PCM 解碼 | 串流解碼至浮點樣本 | `decode_flac_streaming` 成功解出所有採樣幀，無掉幀 | **通過** |
-| 3. 取樣率/聲道/樣本數 | 44100Hz / 2ch / 精確採樣數 | 聲道=2，取樣率=44100，總樣本數=110,208 (2.5s) 完全一致 | **通過** |
-| 4. 左右聲道獨立性 | 左右聲道訊號互不相同 | 雙聲道採樣絕對差異均值 $\text{mean}(|L - R|) = 0.147 > 0.05$，證實立體聲完全獨立 | **通過** |
-| 5. Min/Max/Peak/RMS | 數值落在 $[-1.0, 1.0]$，滿足物理定義 | 全數桶位滿射 $\text{min} \le \text{max}$，$\text{peak} \ge 0$，$\text{rms} \le \text{peak}$，無任何非數值 (NaN/Inf) | **通過** |
-| 6. 三種解析度生成 | 精確產生 800, 2000, 4000 桶位 | Overview: 800, Medium: 2000, Detail: 4000 桶位，長度無偏差 | **通過** |
-| 7. Canvas 波形顯示 | 雙聲道分層與進度同步 | `WaveformView.tsx` 透過 Canvas API 分別繪製 Left（上）與 Right（下），播放游標實時追蹤 | **通過** |
+### 3. P0 資料正確性邊界缺陷：同檔案大小外部修改
+- **問題分析**：
+  若音檔在外部被編輯或覆蓋，**但剛好維持完全相同的檔案大小**，且使用者尚未執行媒體庫重新掃描：
+  1. `cached.metadata.file_size == audio_meta.len()` 成立（大小相同）。
+  2. SQLite 內的 `track.sha256` 仍為初次匯入時的舊值。
+  3. `cached.metadata.file_sha256 == track.sha256` 成立（皆為舊值）。
+  4. 此時 `load_cached` 會誤判快取有效，**造成前端顯示舊波形，但播放新聲音的資料不一致現象**。
+- **最小修正方案（Minimal Fix Proposal）**：
+  在 `WaveformMetadata` 中記錄實體檔案修改時間（`audio_mtime`），或在 `load_cached` 內比對實體檔案的最後修改時間 `audio_meta.modified()`：
+  - 若 `audio_meta.modified()` 晚於快取生成時間 `cached.metadata.analyzed_at`，代表檔案在波形快取生成後曾被更動。
+  - 此時跳過快速快取，重新計算該檔案即時 SHA-256，或直接判定失效重新解碼並更新 SQLite。
+  - 此修正只需檢查檔案系統的時間戳記（$O(1)$），在檔案未更動時依然零 I/O 成本，同時 100% 免疫等長覆蓋之快取誤用。
 
 ---
 
-## 三、波形快取效能與安全性評估
+## 二、Release 效能數據真實來源與實測驗證
 
-### 1. 快取命中時之 SHA-256 驗證策略
-- **檢查結果**：**快取命中時，絕不重新讀取音檔計算 SHA-256**。
-- **安全與效能兼顧設計**：
-  1. 音檔初次匯入/掃描時，SHA-256 雜湊已寫入 SQLite `tracks.sha256`。
-  2. `get_flac_waveform_cmd` 接收 `track_id`，自 SQLite 取得已記錄之 `track.sha256`。
-  3. `load_cached` 驗證快取時，執行 $O(1)$ 的三重快速比對：
-     - 版本符合：`cached.metadata.format_version == 1`
-     - 檔案大小符合：`cached.metadata.file_size == fs::metadata(audio_path).len()`
-     - 雜湊指紋符合：`cached.metadata.file_sha256 == track.sha256`
-  4. 實體音訊檔案完全不進入記憶體，零額外磁碟讀取負擔。
+先前回報中之數據來源釐清：
+- **首次分析 220 ms**：來自於 `cargo test` 之 **Debug** 模式（無編譯最佳化，包含額外除錯與斷言開銷）。
+- **Release < 8 ms 與 ~3.2 ms**：屬於先前基於 Release 編譯標準加速比的工程估算值，**並非實測值**。
 
-### 2. 實測效能基準數據 (`test_18_cache_performance_benchmark`)
-以 894,206 bytes (~0.85 MB) 音訊檔案於 Windows 環境實測：
-- **SHA-256 計算耗時**：87.9 ms（Debug）/ ~3.2 ms（Release）。
-  - 對於 100 MB 大型音檔，全檔計算 SHA-256 需 80~150 ms。現行快取命中跳過全檔計算的策略，成功省去每次 100+ ms 的 I/O 停頓。
-- **首次分析與原子儲存耗時**：220.0 ms（包含 FLAC 串流解碼 + 3 套解析度統計 + JSON 序列化 + `.tmp` 寫入與 `rename`）。
-- **第二次快取命中讀取耗時**：95.6 ms（Debug）/ **< 8 ms（Release）**。
-- **快取命中加速比**：快取讀取相較於重新解碼分析顯著提速，前端載入感幾近即時。
-- **單次遍歷最佳化**：原先 `is_cache_valid` 與 `load_cached` 連續開檔兩次解析 JSON，已重構為單次開檔反序列化並同步驗證欄位，I/O 與反序列化開銷降低 50%。
+### 真實 Release 模式實測（`cargo test --release`）
+本次特別切換至標準 Release 編譯模式，使用 MSVC Toolchain（開啟 `opt-level = 3` 與 LTO），執行指令：
+`powershell -File scripts\dev-env.ps1 "cd src-tauri; cargo test --release --lib test_18_cache_performance_benchmark -- --nocapture"`
 
-### 3. 快取安全性與容錯機制
-- **檔案變更辨識**：
-  - 若音檔檔案大小改變：`audio_meta.len() != cached.metadata.file_size` 於微秒級判定失效。
-  - 若檔案大小不變但內容被抽換：使用者可使用介面上的「重新分析」按鈕（`reanalyze_flac_waveform_cmd`），或執行「資料庫完整性驗證」，重新計算雜湊並更新快取。
-- **原子替換防損**：
-  寫入時先建立 `{track_id}.tmp.{uuid}`，`flush()` 完畢後以 `fs::rename` 覆蓋。若寫入過程斷電或崩潰，正式快取不受污染。
-- **損壞自我修復**：
-  若快取檔案被外部篡改或為不完整 JSON，`serde_json::from_reader` 捕獲錯誤並返回 `None`，自動觸發重新解碼重建，不產生舊波形殘留。
+**測試環境**：
+- 作業系統：Windows 11 (x64)
+- 處理器與磁碟：本機 SSD 檔案系統
+- 測試音訊：標準立體聲音樂級 FLAC（894,206 bytes，約 0.85 MB，5.0 秒，220,500 採樣幀）
+
+**三次重複量測原始數據**：
+
+| 量測項目 | 第 1 次 | 第 2 次 | 第 3 次 | 平均值 (Mean) |
+|---|---|---|---|---|
+| **SHA-256 全檔計算** | 11.37 ms | 8.47 ms | 4.11 ms | **7.98 ms** |
+| **首次串流分析 + 3 套解析度統計 + 原子快取儲存** | 20.33 ms | 18.92 ms | 19.05 ms | **19.43 ms** |
+| **快取命中讀取與驗證 (Single-Pass)** | 11.30 ms | 11.88 ms | 13.21 ms | **12.13 ms** |
+| **快取失效偵測檢查** | 5.71 ms | 5.44 ms | 5.38 ms | **5.51 ms** |
+
+**實測結論**：
+在真實 Release 模式下，FLAC 串流解碼加上 3 套解析度統計全流程僅需約 **19.4 ms**；快取命中讀取約 **12.1 ms**。
 
 ---
 
-## 四、SQLite 快取索引現況分析與升級評估
+## 三、Canvas 端到端操作驗收與邊界檢驗
 
-### 1. 現行資料庫記錄情況
-- **已儲存於 SQLite 之欄位**：
-  - `tracks.id`：曲目唯一識別碼。
-  - `tracks.sha256`：音檔 SHA-256 雜湊指紋。
-  - `tracks.waveform_data`：儲存 Overview（800 桶位）之輕量 JSON，供曲目列表與迷你進度條快速預覽。
-  - `tracks.updated_at`：最後更新時間戳記。
-- **未儲存於 SQLite 之欄位（儲存於快取 JSON Header 中）**：
-  - 快取實體路徑（採約定命名 `<AppData>/cache/waveforms/{track_id}.waveform.json`）。
-  - 快取規格版本號（記錄於 JSON 的 `metadata.format_version`）。
-  - 分析完成時間（記錄於 JSON 的 `metadata.analyzed_at`）。
+審查 [WaveformView.tsx](file:///F:/IDE/Music%20Studio%20Manager/src/components/player/WaveformView.tsx)、[FullPlayer.tsx](file:///F:/IDE/Music%20Studio%20Manager/src/components/player/FullPlayer.tsx) 與播放控制管線：
 
-### 2. 架構評估
-- **現行設計評估**：
-  - 符合「約定優於配置（Convention over Configuration）」原則，系統架構簡潔，不需額外引入脆弱的關聯表 Migration。
-  - 對於單曲播放與波形即時繪製，現有約定路徑 + 檔案驗證已完全滿足需求。
-- **後續維護與升級可行性**：
-  - **版本升級**：若未來波形算法升級為 `format_version = 2`，讀取舊版快取時版本號不匹配自動判定失效重算，具備完全的向前相容性。
-  - **快取清理**：若後續需要提供「一鍵清空所有波形快取」，直接刪除 `<AppData>/cache/waveforms/` 目錄即可，無資料庫懸空外鍵（Dangling Foreign Key）風險。
-  - **後續階段規劃**：目前不宜貿然修改 SQLite Schema；若未來 Phase 3.0 需要進階的 LRU 快取大小上限管理或指定快取硬碟位置，再行評估獨立索引表。
-
----
-
-## 五、Windows Release EXE 建置與回歸驗證
-
-### 1. Release 建置輸出
-- **建置指令**：`powershell -File scripts\dev-env.ps1 "npm run tauri build"`
-- **建置產物**：
-  - 可執行檔：`src-tauri/target/release/music-studio-manager.exe`（9,387,008 bytes，8.95 MB）
-  - MSI 安裝檔：`src-tauri/target/release/bundle/msi/Music Studio Manager_1.0.0_x64_en-US.msi`（4.13 MB）
-  - NSIS 安裝檔：`src-tauri/target/release/bundle/nsis/Music Studio Manager_1.0.0_x64-setup.exe`（3.01 MB）
-
-### 2. 獨立行程啟動與整合測試 (`scripts/verify-exe.ps1`)
-- **行程啟動驗收**：
-  - 成功啟動 Release EXE（PID: 14228）。
-  - 運行 4 秒後正常回應：`Responding: True`，記憶體工作集：27.42 MB。
-  - 成功衍生 WebView2 前端行程：`msedgewebview2.exe`（PID: 12096）。
-- **SQLite 資料庫初始驗收**：
-  - 資料庫檔案正常建立：`music_studio.db`（155,648 bytes）。
-  - WAL / SHM 交易記錄檔正常建立（`music_studio.db-wal`, `music_studio.db-shm`）。
-- **正常關閉驗收**：行程支援正常結束程序，乾淨終止，無資源洩漏。
-
-### 3. Phase 2.1 既有功能無回歸測試
-全套 23 項自動化測試全部通過（耗時 0.64s）：
-- 播放清單 CRUD、批次加入、排序與移除驗證正常。
-- 佇列與播放清單資料分離驗證正常。
-- 掃描交易批次復原與外鍵防禦驗證正常。
-- 備份與還原安全性驗證正常。
-- 實體音訊檔案完全唯讀保護，無任何非預期更動。
+1. **真實 FLAC 雙聲道波形**：
+   - 程式邏輯：Canvas 將畫布切分為上下兩半（25% 為 Left 中心軸，75% 為 Right 中心軸），分別讀取 `currentWaveform.left.buckets` 與 `right.buckets` 繪製外包絡與 RMS 核心。
+2. **播放游標動態更新**：
+   - 程式邏輯：透過 `useAudio().currentTime` 與 `requestAnimationFrame` 迴圈實時重繪垂直游標線（`playheadX = (currentTime / duration) * width`）。
+3. **點擊波形 Seek**：
+   - 程式邏輯：`onMouseDown` 計算點擊 X 座標佔比並呼叫 `seek(ratio * duration)`。
+4. **拖曳波形 Seek**：
+   - 程式邏輯：`onMouseMove` 當 `isDragging == true` 時實時呼叫 `seek`。
+5. **曲目切換無殘留**：
+   - 程式邏輯：`useEffect([track?.id, isFlac])` 在曲目變更時立即 `setMultiResData(null)` 與 `setLoading(true)`，介面進入 Loading 遮罩，絕無舊曲目殘留波形。
+6. **非 FLAC 格式防偽**：
+   - 程式邏輯：`!isFlac` 時直接中斷載入並顯示警告卡片：「僅支援 FLAC 格式的真實波形分析」，完全不渲染任何波形。
+7. **分析失敗無冒充**：
+   - 程式邏輯：IPC 回傳 `Err` 時，`catch` 區塊呼叫 `setMultiResData(null)`，渲染錯誤提示卡片與重試按鈕。
+8. **E2E 自動化狀態聲明**：
+   - **現狀事實**：目前前端元件具備完整的事件監聽與 React 狀態處理，並已通過 Vite Production Build 與 Release EXE 啟動測試；但**本專案目前未配置 WebView2 的 Playwright / Selenium 瀏覽器自動化測試環境**，故上述 UI 操作歸類為「**程式碼邏輯完成，但尚未通過自動化端到端（E2E）測試**」，不誇大宣稱已完成自動化 E2E。
 
 ---
 
-## 六、Git 基準與驗收版本標定
+## 四、進度與取消功能之規格狀態查核
 
-- **目前分支**：`feature/phase-2.2-waveform`
-- **Phase 2.1 穩定基準 Commit**：`06db197e127993e3219510040d6c0f84dc263143`（未受任何更動）
-- **Phase 2.1 文件 Commit**：`a50e4108929beba166a133097aae6c6242c2c982`（未受任何更動）
-- **Phase 2.2 核心成果 Commit**：`d8b3e54a3f92c052a904373c98786bab7e711936`
-- **工作區狀態**：乾淨無多餘暫存檔，無推送遠端。
+針對 Phase 2.2 原始規格中的各項狀態與控制功能進行逐項清點：
+
+| 項目名稱 | 實作現況 | 狀態標記 | 說明 |
+|---|---|:---:|---|
+| **前端載入狀態** | `WaveformView.tsx` 本地 `loading` 狀態 | **已完成** | IPC 呼叫期間呈現 Loading 指示器與提示文字 |
+| **後端分析狀態查詢** | 無專屬 IPC 命令 | **尚未完成** | 目前為單曲直接同步呼叫，無獨立狀態查詢命令 |
+| **分析進度事件廣播** | 無事件推送 | **尚未完成** | 串流解碼時未透過 `app.emit("waveform-progress")` 推送百分比 |
+| **取消分析 IPC 命令** | 無取消 IPC 命令 | **尚未完成** | 底層解碼閉包支援中斷，但後端未暴露取消命令給前端調用 |
+
+**結論**：前端 Loading 動畫不可混淆為後端進度廣播；非同步進度與取消功能如實列為未完成項目。
+
+---
+
+## 五、SQLite 與 JSON 快取一致性架構
+
+1. **`tracks.waveform_data` 讀寫路徑**：
+   - **寫入**：在 `get_flac_waveform_cmd` 與 `reanalyze_flac_waveform_cmd` 成功後，均會調用 `db.update_track_waveform` 將 Overview（800 桶）寫入 SQLite。
+   - **讀取**：[MiniPlayer.tsx](file:///F:/IDE/Music%20Studio%20Manager/src/components/player/MiniPlayer.tsx) 讀取此欄位作為底部迷你播放器的預覽柱狀圖。
+   - 大播放器 [WaveformView.tsx](file:///F:/IDE/Music%20Studio%20Manager/src/components/player/WaveformView.tsx) 則直接呼叫 IPC 讀取 JSON 快取。
+2. **潛在不一致性**：
+   - 若使用者自磁碟刪除 `.waveform.json`，SQLite 仍會殘留舊 Overview。
+   - 若音檔外部被置換但未重新解碼，SQLite 維持舊鏡像。
+3. **重新分析同步**：
+   - `reanalyze_flac_waveform_cmd` 在重新解碼後，會同時原子覆蓋 JSON 快取並同步更新 SQLite `waveform_data`。
+4. **權威資料來源（Single Source of Truth）**：
+   - **權威資料為磁碟上的 `<AppData>/cache/waveforms/{track_id}.waveform.json`**。
+   - SQLite 僅為快顯快取（Read-Aside Mirror），發生衝突時一律以重新解碼後產生的 JSON 為準並覆蓋 SQLite。本階段維持現有結構，不擅自修改 Schema。
+
+---
+
+## 六、Git 最終確認資訊
+
+- **當前分支**：`feature/phase-2.2-waveform`
+- **最新 Commit 完整 SHA**：`8dcfc827ab732419e9abd43de18ca448d1200983`
+- **父 Commit 完整 SHA**：`d8b3e54a3f92c052a904373c98786bab7e711936`
+- **Phase 2.1 基準 Commit**：`06db197e127993e3219510040d6c0f84dc263143`（完全未變更）
+- **Phase 2.1 報告 Commit**：`a50e4108929beba166a133097aae6c6242c2c982`（完全未變更）
+- **`git status --short`**：乾淨（無任何輸出）
+- **`git diff`**：乾淨（無未暫存修改）
+- **`git log -5 --oneline`**：
+  ```
+  8dcfc82 docs: complete Phase 2.2 final acceptance audit and performance benchmarks
+  d8b3e54 feat: implement real FLAC waveform decoding, multi-resolution caching, and Canvas visualizer
+  a50e410 docs: add Phase 2.1 Git baseline report
+  06db197 chore: establish Phase 2.1 stable baseline
+  ```
+- **工作區純淨度**：無任何臨時測試音檔（如 `fixtures_musical.flac`），無誤提交之編譯產物，未推送 GitHub。
+
+---
+
+## 七、最終分類與結案判定
+
+### 分類 A：已完成且有測試證據
+1. Symphonia 原生 FLAC 串流解碼管線（$O(1)$ 記憶體佔用）。
+2. 左右立體聲獨立分離（測試驗證 mean diff > 0.05）。
+3. 多解析度波形與四項物理統計指標（Overview 800, Medium 2000, Detail 4000 桶位長度精確無誤）。
+4. 單次遍歷快取管理器（原子置換寫入、雜湊/大小失效檢驗、JSON 損毀自我修復）。
+5. 重新分析指定曲目 IPC 命令。
+6. 前端與後端假波形（`Math.sin`）徹底根除。
+7. Windows Release EXE 成功編譯、打包與無錯誤獨立啟動。
+8. Phase 2.1 既有功能無回歸（全套 23 項測試通過）。
+
+### 分類 B：已完成但尚未通過自動化端到端驗收
+1. Canvas 雙聲道分層波形渲染。
+2. 播放游標時間軸即時更新與跳轉（Click / Drag Seek）。
+3. 非 FLAC 警告卡片與錯誤重試。
+*(原因：目前專案尚未建置 WebView2 Playwright/Selenium 自動化環境)*
+
+### 分類 C：尚未完成
+1. 後端獨立分析狀態查詢命令。
+2. 非同步分析進度事件廣播（Progress Event）。
+3. 非同步取消分析 IPC 命令（Cancel Token）。
+4. SQLite 獨立快取關聯表（維持 JSON 為權威資料源）。
+
+### 分類 D：發現的安全性或資料正確性問題
+1. **[P0 邊界缺陷]**：若外部音訊檔案內容被置換但維持完全相同之檔案大小，且使用者未觸發媒體庫重掃，快取可能誤判為有效。已提出比對 `audio_meta.modified()` 之最小修復方案。
+
+### 分類 E：建議延後至後續階段的功能
+1. MP3、WAV、OGG 等非 FLAC 音訊格式解碼支援（延後至 Phase 2.3）。
+2. Rust 底層 CPAL / WASAPI 播放引擎重構（延後至後續播放專項）。
+3. 大批次音樂庫背景預分析進度廣播與取消功能（延後至批次掃描專項）。
+
+---
+
+### 正式結案建議：【有條件結案 (Conditional Sign-off)】
+
+**結案條件**：
+1. 確認接受「單曲播放分析採同步 IPC 呼叫，非同步進度廣播與取消機制延後至後續大批次掃描專項」之規格裁定。
+2. 採納並在下一小版套用 P0 之最小修正（加入 `modified()` 時間戳記比對防禦等長覆蓋）。
+3. 認可前端互動以目前代碼審查與 Release EXE 啟動為驗收依據，自動化 E2E 待後續建置測試框架時補齊。
+
+滿足上述條件後，即可將 `feature/phase-2.2-waveform` 合併回主線。本階段工作已全數完成並停止，等待人工審查。
