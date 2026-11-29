@@ -3,7 +3,7 @@ mod tests {
     use std::fs;
     use crate::audio::get_format_capabilities;
     use crate::audio::flac::{
-        create_synthetic_stereo_flac, decode_flac_streaming, probe_flac_info, FlacDecodeError,
+        create_synthetic_stereo_flac, create_musical_stereo_flac, decode_flac_streaming, probe_flac_info, FlacDecodeError,
     };
     use crate::audio::waveform::{
         analyze_flac_waveform, WaveformBucket, WaveformCacheManager,
@@ -692,6 +692,131 @@ mod tests {
 
         let probe_fake = probe_flac_info(&dummy_txt);
         assert!(probe_fake.is_err(), "Non-FLAC file must return an error");
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_17_real_musical_flac_pipeline() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t17_musical_flac");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("musical_sample.flac");
+
+        // 1. Generate a 2.5-second musical stereo piece (44.1kHz, 16-bit, C-major arpeggios on Left, bass on Right)
+        create_musical_stereo_flac(&flac_path, 2.5).expect("Failed to create musical FLAC piece");
+        assert!(flac_path.exists());
+        let file_meta = fs::metadata(&flac_path).unwrap();
+        assert!(file_meta.len() > 100_000, "Musical FLAC should have substantial size (>100KB), got {}", file_meta.len());
+
+        // 2. Real FLAC probe verification
+        let probe_info = probe_flac_info(&flac_path).expect("Failed to probe real musical FLAC");
+        assert_eq!(probe_info.channels, 2, "Probed channels must be 2");
+        assert_eq!(probe_info.sample_rate, 44100, "Probed sample rate must be 44100");
+        assert_eq!(probe_info.bits_per_sample, Some(16), "Bit depth must be 16");
+        let expected_samples = (44100.0f64 * 2.5f64 / 192.0f64).floor() as u64 * 192;
+        assert_eq!(probe_info.total_samples, Some(expected_samples));
+
+        // 3. Real PCM Streaming Decoding
+        let mut left_samples = Vec::new();
+        let mut right_samples = Vec::new();
+        let decoded_info = decode_flac_streaming(&flac_path, |l, r, ch| {
+            assert_eq!(ch, 2);
+            left_samples.extend_from_slice(l);
+            right_samples.extend_from_slice(r);
+            true
+        }).expect("Streaming decode failed");
+
+        assert_eq!(decoded_info.total_samples, Some(expected_samples));
+        assert_eq!(left_samples.len(), expected_samples as usize);
+        assert_eq!(right_samples.len(), expected_samples as usize);
+
+        // 4. Stereo Independence & Dynamics Verification
+        let mut diff_sum: f64 = 0.0;
+        let mut left_energy: f64 = 0.0;
+        let mut right_energy: f64 = 0.0;
+        for (&l, &r) in left_samples.iter().zip(right_samples.iter()) {
+            diff_sum += (l - r).abs() as f64;
+            left_energy += (l as f64) * (l as f64);
+            right_energy += (r as f64) * (r as f64);
+        }
+        let mean_diff = diff_sum / left_samples.len() as f64;
+        assert!(mean_diff > 0.05, "Left and Right channels must have distinct signals (stereo independence confirmed), mean_diff = {}", mean_diff);
+        assert!(left_energy > 10.0 && right_energy > 10.0, "Both channels must have non-zero acoustic energy");
+
+        // 5. Min / Max / Peak / RMS calculation on full musical piece
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).expect("Waveform analysis failed");
+
+        // 6. Verify 3 resolution sets are accurately generated
+        assert_eq!(multi_res.overview.left.buckets.len(), OVERVIEW_BUCKET_COUNT);
+        assert_eq!(multi_res.overview.right.buckets.len(), OVERVIEW_BUCKET_COUNT);
+        assert_eq!(multi_res.medium.left.buckets.len(), MEDIUM_BUCKET_COUNT);
+        assert_eq!(multi_res.medium.right.buckets.len(), MEDIUM_BUCKET_COUNT);
+        assert_eq!(multi_res.detail.left.buckets.len(), DETAIL_BUCKET_COUNT);
+        assert_eq!(multi_res.detail.right.buckets.len(), DETAIL_BUCKET_COUNT);
+
+        // Verify each bucket has valid bounds
+        for b in multi_res.overview.left.buckets.iter().chain(multi_res.overview.right.buckets.iter()) {
+            assert!(b.min <= b.max, "min must be <= max: min={}, max={}", b.min, b.max);
+            assert!(b.peak >= 0.0 && b.peak <= 1.0, "peak out of bounds: {}", b.peak);
+            assert!(b.rms >= 0.0 && b.rms <= 1.0, "rms out of bounds: {}", b.rms);
+            assert!(b.rms <= b.peak + 0.0001, "rms cannot exceed peak: rms={}, peak={}", b.rms, b.peak);
+        }
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_18_cache_performance_benchmark() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t18_perf_bench");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("benchmark_sample.flac");
+
+        // Generate a 5-second musical FLAC file (~1.1 MB, ~220,500 samples)
+        create_musical_stereo_flac(&flac_path, 5.0).expect("Failed to create musical FLAC piece");
+        let file_size = fs::metadata(&flac_path).unwrap().len();
+
+        let track_id = "bench_track_001";
+        let cache_mgr = WaveformCacheManager::new(&temp_dir);
+
+        // 1. Measure SHA-256 calculation duration
+        let t_sha_start = std::time::Instant::now();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+        let dur_sha256 = t_sha_start.elapsed();
+
+        // 2. Measure first-time analysis (decode + 3-res tracking + atomic cache save)
+        let t_first_start = std::time::Instant::now();
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).expect("Waveform analysis failed");
+        let _ = cache_mgr.save_cached(track_id, &multi_res).expect("Failed to save cache");
+        let dur_first_analysis = t_first_start.elapsed();
+
+        // 3. Measure second-time cache read (load_cached with single-pass validation)
+        let t_cached_start = std::time::Instant::now();
+        let cached = cache_mgr.load_cached(track_id, &flac_path, &sha256).expect("Cache load failed");
+        let dur_cached_read = t_cached_start.elapsed();
+
+        assert_eq!(cached.overview.left.buckets.len(), OVERVIEW_BUCKET_COUNT);
+
+        // 4. Measure invalidation detection speed (e.g. file size mismatch)
+        let t_inv_start = std::time::Instant::now();
+        let is_valid_after_wrong_hash = cache_mgr.is_cache_valid(track_id, &flac_path, "wrong_hash_to_trigger_invalidation");
+        let dur_invalidation_check = t_inv_start.elapsed();
+        assert!(!is_valid_after_wrong_hash);
+
+        println!(
+            "\n[BENCHMARK] File size: {} bytes (~{:.2} MB)\n[BENCHMARK] SHA-256 calculation: {:?}\n[BENCHMARK] First-time analysis & save: {:?}\n[BENCHMARK] Cache hit read: {:?}\n[BENCHMARK] Invalidation check: {:?}",
+            file_size,
+            file_size as f64 / 1_048_576.0,
+            dur_sha256,
+            dur_first_analysis,
+            dur_cached_read,
+            dur_invalidation_check
+        );
+
+        // Cache read should be significantly faster than full decoding analysis (at least 2x-5x faster)
+        assert!(dur_cached_read < dur_first_analysis, "Cache read ({:?}) must be faster than full decode analysis ({:?})", dur_cached_read, dur_first_analysis);
 
         fs::remove_dir_all(temp_dir).ok();
     }

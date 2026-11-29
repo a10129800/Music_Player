@@ -266,54 +266,42 @@ impl WaveformCacheManager {
         self.cache_dir.join(format!("{}.waveform.json", track_id))
     }
 
-    /// Checks if a valid, uncorrupted, matching cache exists for the given audio file
-    pub fn is_cache_valid(&self, track_id: &str, audio_path: &Path, expected_sha256: &str) -> bool {
-        let cache_path = self.get_cache_path(track_id);
-        if !cache_path.exists() {
-            return false;
-        }
-
-        let audio_meta = match fs::metadata(audio_path) {
-            Ok(m) => m,
-            Err(_) => return false,
-        };
-
-        let file = match File::open(&cache_path) {
-            Ok(f) => f,
-            Err(_) => return false,
-        };
-
-        let reader = BufReader::new(file);
-        let cached: WaveformMultiRes = match serde_json::from_reader(reader) {
-            Ok(data) => data,
-            Err(_) => return false, // JSON corruption detected
-        };
-
-        // Cache Invalidation Rules:
-        // 1. Format version must match
-        // 2. File size must match
-        // 3. File SHA256 must match
-        cached.metadata.format_version == WAVEFORM_CACHE_VERSION
-            && cached.metadata.file_size == audio_meta.len()
-            && cached.metadata.file_sha256 == expected_sha256
-            && !cached.overview.left.buckets.is_empty()
-    }
-
-    /// Reads cache if valid; otherwise returns None
+    /// Reads cache if valid and uncorrupted; otherwise returns None in a single pass
     pub fn load_cached(
         &self,
         track_id: &str,
         audio_path: &Path,
         expected_sha256: &str,
     ) -> Option<WaveformMultiRes> {
-        if !self.is_cache_valid(track_id, audio_path, expected_sha256) {
+        let cache_path = self.get_cache_path(track_id);
+        if !cache_path.exists() {
             return None;
         }
 
-        let cache_path = self.get_cache_path(track_id);
+        let audio_meta = fs::metadata(audio_path).ok()?;
         let file = File::open(&cache_path).ok()?;
         let reader = BufReader::new(file);
-        serde_json::from_reader(reader).ok()
+        let cached: WaveformMultiRes = serde_json::from_reader(reader).ok()?;
+
+        // Cache Invalidation Rules:
+        // 1. Format version must match
+        // 2. File size must match
+        // 3. File SHA256 must match
+        // 4. Waveform data must be populated
+        if cached.metadata.format_version == WAVEFORM_CACHE_VERSION
+            && cached.metadata.file_size == audio_meta.len()
+            && cached.metadata.file_sha256 == expected_sha256
+            && !cached.overview.left.buckets.is_empty()
+        {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    /// Checks if a valid, uncorrupted, matching cache exists for the given audio file
+    pub fn is_cache_valid(&self, track_id: &str, audio_path: &Path, expected_sha256: &str) -> bool {
+        self.load_cached(track_id, audio_path, expected_sha256).is_some()
     }
 
     /// Saves multi-resolution waveform data atomically using a `.tmp` file and rename

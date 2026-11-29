@@ -243,8 +243,26 @@ fn flac_crc16(data: &[u8]) -> u16 {
     crc
 }
 
+fn encode_utf8_frame_num(num: u64, out: &mut Vec<u8>) {
+    if num < 0x80 {
+        out.push(num as u8);
+    } else if num < 0x800 {
+        out.push((0xC0 | (num >> 6)) as u8);
+        out.push((0x80 | (num & 0x3F)) as u8);
+    } else if num < 0x10000 {
+        out.push((0xE0 | (num >> 12)) as u8);
+        out.push((0x80 | ((num >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (num & 0x3F)) as u8);
+    } else {
+        out.push((0xF0 | (num >> 18)) as u8);
+        out.push((0x80 | ((num >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((num >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (num & 0x3F)) as u8);
+    }
+}
+
 /// Generates a synthetic, valid 16-bit 44.1kHz stereo FLAC file with Verbatim subframes.
-/// Left channel contains a 440Hz sine wave; Right channel contains an 880Hz sine wave.
+/// Left channel contains a 440Hz tone; Right channel contains an 880Hz tone.
 pub fn create_synthetic_stereo_flac(path: &Path, num_frames: usize) -> std::io::Result<()> {
     let block_size = 192u16;
     let total_samples = (block_size as u64) * (num_frames as u64);
@@ -279,7 +297,8 @@ pub fn create_synthetic_stereo_flac(path: &Path, num_frames: usize) -> std::io::
     for frame_idx in 0..num_frames {
         let mut frame_body = Vec::new();
         // 0xFF, 0xF8 (sync code), 0x19 (192 samples, 44.1kHz), 0x18 (2ch, 16bit)
-        frame_body.extend_from_slice(&[0xFF, 0xF8, 0x19, 0x18, frame_idx as u8]);
+        frame_body.extend_from_slice(&[0xFF, 0xF8, 0x19, 0x18]);
+        encode_utf8_frame_num(frame_idx as u64, &mut frame_body);
         let c8 = flac_crc8(&frame_body);
         frame_body.push(c8);
 
@@ -297,6 +316,85 @@ pub fn create_synthetic_stereo_flac(path: &Path, num_frames: usize) -> std::io::
             let t = (frame_idx as f64 * block_size as f64 + i as f64) / sample_rate as f64;
             let val = ((2.0 * std::f64::consts::PI * 880.0 * t).sin() * 12000.0) as i16;
             frame_body.extend_from_slice(&val.to_be_bytes());
+        }
+
+        let c16 = flac_crc16(&frame_body);
+        frame_body.extend_from_slice(&c16.to_be_bytes());
+        buf.extend_from_slice(&frame_body);
+    }
+
+    std::fs::write(path, buf)
+}
+
+/// Generates a realistic musical stereo FLAC file playable by standard media players.
+/// Left channel contains musical arpeggios (C4, E4, G4, C5) with decay envelope;
+/// Right channel contains bass accompaniment (C3, G3) with dynamic modulation.
+pub fn create_musical_stereo_flac(path: &Path, duration_sec: f64) -> std::io::Result<()> {
+    let block_size = 192u16;
+    let sample_rate = 44100u32;
+    let num_frames = ((sample_rate as f64 * duration_sec) / block_size as f64).floor() as usize;
+    let total_samples = (block_size as u64) * (num_frames as u64);
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"fLaC");
+
+    // STREAMINFO header
+    buf.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+
+    let mut sinfo = Vec::new();
+    sinfo.extend_from_slice(&block_size.to_be_bytes());
+    sinfo.extend_from_slice(&block_size.to_be_bytes());
+    sinfo.extend_from_slice(&[0x00, 0x00, 0x00]);
+    sinfo.extend_from_slice(&[0x00, 0x00, 0x00]);
+
+    let b0 = ((sample_rate >> 12) & 0xFF) as u8;
+    let b1 = ((sample_rate >> 4) & 0xFF) as u8;
+    let b2 = (((sample_rate & 0x0F) << 4) | (1 << 1) | ((15 >> 4) & 0x01)) as u8;
+    let b3 = (((15 & 0x0F) << 4) | (((total_samples >> 32) & 0x0F) as u8)) as u8;
+    let b4_7 = (total_samples as u32).to_be_bytes();
+    sinfo.extend_from_slice(&[b0, b1, b2, b3]);
+    sinfo.extend_from_slice(&b4_7);
+    sinfo.extend_from_slice(&[0u8; 16]); // MD5
+
+    buf.extend_from_slice(&sinfo);
+
+    // Audio Frames
+    for frame_idx in 0..num_frames {
+        let mut frame_body = Vec::new();
+        frame_body.extend_from_slice(&[0xFF, 0xF8, 0x19, 0x18]);
+        encode_utf8_frame_num(frame_idx as u64, &mut frame_body);
+        let c8 = flac_crc8(&frame_body);
+        frame_body.push(c8);
+
+        // Subframe 0 (Left): Musical Arpeggio
+        frame_body.push(0x02);
+        for i in 0..block_size {
+            let t = (frame_idx as f64 * block_size as f64 + i as f64) / sample_rate as f64;
+            let chord_t = t % 1.0;
+            let freq_l = if chord_t < 0.25 {
+                261.63 // C4
+            } else if chord_t < 0.50 {
+                329.63 // E4
+            } else if chord_t < 0.75 {
+                392.00 // G4
+            } else {
+                523.25 // C5
+            };
+            let sub_t = chord_t % 0.25;
+            let env = (-sub_t * 6.0).exp();
+            let val_l = ((2.0 * std::f64::consts::PI * freq_l * t).sin() * 18000.0 * env) as i16;
+            frame_body.extend_from_slice(&val_l.to_be_bytes());
+        }
+
+        // Subframe 1 (Right): Bass Counterpoint
+        frame_body.push(0x02);
+        for i in 0..block_size {
+            let t = (frame_idx as f64 * block_size as f64 + i as f64) / sample_rate as f64;
+            let chord_t = t % 1.0;
+            let freq_r = if chord_t < 0.5 { 130.81 } else { 196.00 }; // C3 / G3
+            let env_r = 0.8 + 0.2 * (2.0 * std::f64::consts::PI * 2.0 * t).sin();
+            let val_r = ((2.0 * std::f64::consts::PI * freq_r * t).sin() * 22000.0 * env_r) as i16;
+            frame_body.extend_from_slice(&val_r.to_be_bytes());
         }
 
         let c16 = flac_crc16(&frame_body);
