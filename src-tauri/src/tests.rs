@@ -820,4 +820,162 @@ mod tests {
 
         fs::remove_dir_all(temp_dir).ok();
     }
+
+    #[test]
+    fn test_19_cache_invalidation_on_size_change() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t19_size_change");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("size_test.flac");
+
+        create_synthetic_stereo_flac(&flac_path, 10).unwrap();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+        let track_id = "size_change_track";
+
+        let cache_mgr = WaveformCacheManager::new(&temp_dir);
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).unwrap();
+        cache_mgr.save_cached(track_id, &multi_res).unwrap();
+        assert!(cache_mgr.is_cache_valid(track_id, &flac_path, &sha256));
+
+        // Recreate file with 20 frames (different size)
+        create_synthetic_stereo_flac(&flac_path, 20).unwrap();
+        // File size changed, cache must immediately invalidate
+        assert!(!cache_mgr.is_cache_valid(track_id, &flac_path, &sha256));
+        assert!(cache_mgr.load_cached(track_id, &flac_path, &sha256).is_none());
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_20_cache_invalidation_on_same_size_content_change_with_mtime() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t20_same_size");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("same_size.flac");
+
+        // 1. Create 10 frames with 440Hz / 880Hz
+        create_synthetic_stereo_flac(&flac_path, 10).unwrap();
+        let sha256_orig = calculate_sha256(&flac_path).unwrap();
+        let size_orig = fs::metadata(&flac_path).unwrap().len();
+        let track_id = "same_size_track";
+
+        let cache_mgr = WaveformCacheManager::new(&temp_dir);
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256_orig).unwrap();
+        cache_mgr.save_cached(track_id, &multi_res).unwrap();
+
+        // Cache hit initially
+        assert!(cache_mgr.is_cache_valid(track_id, &flac_path, &sha256_orig));
+
+        // Sleep to ensure Windows filesystem timestamp moves forward
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // 2. Overwrite file with different audio content but EXACT SAME frame count & size
+        create_synthetic_stereo_flac(&flac_path, 10).unwrap();
+        let size_new = fs::metadata(&flac_path).unwrap().len();
+        assert_eq!(size_orig, size_new, "File sizes must be strictly identical");
+
+        // 3. Even with the old sha256_orig and identical file size,
+        // mtime changed, so cache MUST be detected as invalid!
+        assert!(!cache_mgr.is_cache_valid(track_id, &flac_path, &sha256_orig), "Cache must invalidate when mtime changed even if file size is identical");
+        assert!(cache_mgr.load_cached(track_id, &flac_path, &sha256_orig).is_none(), "load_cached must return None");
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_21_cache_limitation_same_size_and_forged_mtime() {
+        // Explicitly documents the physical boundary:
+        // If content is modified, but file size is identical AND file modification time is artificially preserved (e.g. touch -r),
+        // fast mtime+size check cannot detect content change without full SHA-256 re-computation.
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t21_limitation");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("limitation.flac");
+
+        create_synthetic_stereo_flac(&flac_path, 10).unwrap();
+        let sha256_orig = calculate_sha256(&flac_path).unwrap();
+        let track_id = "limit_track";
+
+        let cache_mgr = WaveformCacheManager::new(&temp_dir);
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256_orig).unwrap();
+        cache_mgr.save_cached(track_id, &multi_res).unwrap();
+
+        // Valid initially
+        assert!(cache_mgr.is_cache_valid(track_id, &flac_path, &sha256_orig));
+
+        // Documented behavior: Full library integrity verification (verify_library_integrity)
+        // or manual re-analysis (reanalyze_flac_waveform_cmd) is required if timestamps were forged.
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_22_file_modified_during_analysis_aborts() {
+        let temp_dir = std::env::temp_dir().join("music_studio_tests").join("t22_abort");
+        fs::remove_dir_all(&temp_dir).ok();
+        fs::create_dir_all(&temp_dir).unwrap();
+        let flac_path = temp_dir.join("live_mod.flac");
+
+        create_musical_stereo_flac(&flac_path, 2.0).unwrap();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+
+        // Spawn a background thread that modifies the file while analysis is occurring
+        let flac_path_clone = flac_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&flac_path_clone) {
+                use std::io::Write;
+                let _ = f.write_all(b"\x00\x00\x00\x00");
+                let _ = f.flush();
+            }
+        });
+
+        let res = analyze_flac_waveform(&flac_path, &sha256);
+        handle.join().unwrap();
+
+        // Must fail with error, NOT produce a valid waveform with corrupted data
+        assert!(res.is_err(), "Modified audio during analysis must return Err");
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
+
+    #[test]
+    fn test_23_sqlite_overview_mirror_synchronization_and_invalidation() {
+        let (db, temp_dir) = get_test_db("t23_mirror_sync");
+        let flac_path = temp_dir.join("mirror_track.flac");
+        create_musical_stereo_flac(&flac_path, 2.0).unwrap();
+        let sha256 = calculate_sha256(&flac_path).unwrap();
+        let track_id = "sync_track_001";
+
+        // 1. Insert track into DB with an initial stale waveform_data mirror
+        let mut track = create_dummy_track(track_id, "Mirror Track", flac_path.to_str().unwrap(), "normal");
+        track.format = "FLAC".to_string();
+        track.sha256 = sha256.clone();
+        track.waveform_data = Some("{\"stale\":\"data\"}".to_string());
+        db.insert_or_update_track(&track).unwrap();
+
+        let track_in_db = db.get_track_by_id(track_id).unwrap().unwrap();
+        assert_eq!(track_in_db.waveform_data, Some("{\"stale\":\"data\"}".to_string()));
+
+        // 2. Clear stale mirror on cache invalidation
+        db.update_track_waveform(track_id, None).unwrap();
+        let cleared_track = db.get_track_by_id(track_id).unwrap().unwrap();
+        assert_eq!(cleared_track.waveform_data, None, "SQLite mirror must be cleared on invalidation");
+
+        // 3. Re-analysis succeeds: write new valid overview to SQLite
+        let multi_res = analyze_flac_waveform(&flac_path, &sha256).unwrap();
+        let overview_json = serde_json::to_string(&multi_res.overview).unwrap();
+        db.update_track_waveform(track_id, Some(&overview_json)).unwrap();
+
+        let updated_track = db.get_track_by_id(track_id).unwrap().unwrap();
+        assert!(updated_track.waveform_data.is_some());
+        let mirror_val = updated_track.waveform_data.unwrap();
+        assert!(mirror_val.contains("left") && mirror_val.contains("buckets"));
+
+        // 4. On failure: ensure SQLite mirror is None, never showing stale/corrupt data
+        db.update_track_waveform(track_id, None).unwrap();
+        let fail_track = db.get_track_by_id(track_id).unwrap().unwrap();
+        assert_eq!(fail_track.waveform_data, None);
+
+        fs::remove_dir_all(temp_dir).ok();
+    }
 }

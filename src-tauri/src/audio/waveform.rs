@@ -6,10 +6,19 @@ use serde::{Deserialize, Serialize};
 
 use super::flac::{decode_flac_streaming, probe_flac_info, FlacDecodeError};
 
-pub const WAVEFORM_CACHE_VERSION: u32 = 1;
+pub const WAVEFORM_CACHE_VERSION: u32 = 2;
 pub const OVERVIEW_BUCKET_COUNT: usize = 800;
 pub const MEDIUM_BUCKET_COUNT: usize = 2000;
 pub const DETAIL_BUCKET_COUNT: usize = 4000;
+
+/// Helper to obtain file modification time in milliseconds since UNIX epoch.
+/// Returns None if modified time cannot be determined.
+pub fn get_file_mtime_ms(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WaveformBucket {
@@ -50,6 +59,7 @@ pub struct WaveformMetadata {
     pub format_version: u32,
     pub file_sha256: String,
     pub file_size: u64,
+    pub modified_time_ms: u64,
     pub analyzed_at: String,
 }
 
@@ -204,8 +214,10 @@ pub fn analyze_flac_waveform(
     sha256: &str,
 ) -> Result<WaveformMultiRes, FlacDecodeError> {
     let stream_info = probe_flac_info(flac_path)?;
-    let file_metadata = fs::metadata(flac_path).map_err(|e| FlacDecodeError::IoError(e.to_string()))?;
-    let file_size = file_metadata.len();
+    let pre_meta = fs::metadata(flac_path).map_err(|e| FlacDecodeError::IoError(e.to_string()))?;
+    let file_size_before = pre_meta.len();
+    let mtime_before = get_file_mtime_ms(&pre_meta)
+        .ok_or_else(|| FlacDecodeError::IoError("Failed to obtain file modification time".to_string()))?;
 
     // Use estimated or probed total frames
     let total_frames = stream_info.total_samples.unwrap_or(
@@ -225,6 +237,18 @@ pub fn analyze_flac_waveform(
         true
     })?;
 
+    // Post-analysis file integrity check: verify file was not modified during decoding
+    let post_meta = fs::metadata(flac_path).map_err(|e| FlacDecodeError::IoError(e.to_string()))?;
+    let file_size_after = post_meta.len();
+    let mtime_after = get_file_mtime_ms(&post_meta)
+        .ok_or_else(|| FlacDecodeError::IoError("Failed to obtain post-analysis file modification time".to_string()))?;
+
+    if file_size_before != file_size_after || mtime_before != mtime_after {
+        return Err(FlacDecodeError::CorruptedFile(
+            "Audio file was modified during waveform analysis; analysis aborted".to_string(),
+        ));
+    }
+
     let actual_total_samples = decoded_info.total_samples.unwrap_or(total_frames);
     let duration_ms = ((actual_total_samples as f64 / decoded_info.sample_rate as f64) * 1000.0) as u64;
 
@@ -235,7 +259,8 @@ pub fn analyze_flac_waveform(
         duration_ms,
         format_version: WAVEFORM_CACHE_VERSION,
         file_sha256: sha256.to_string(),
-        file_size,
+        file_size: file_size_before,
+        modified_time_ms: mtime_before,
         analyzed_at: Local::now().to_rfc3339(),
     };
 
@@ -279,6 +304,9 @@ impl WaveformCacheManager {
         }
 
         let audio_meta = fs::metadata(audio_path).ok()?;
+        // Conservative policy: if modification time cannot be obtained, do not treat cache as valid
+        let current_mtime_ms = get_file_mtime_ms(&audio_meta)?;
+
         let file = File::open(&cache_path).ok()?;
         let reader = BufReader::new(file);
         let cached: WaveformMultiRes = serde_json::from_reader(reader).ok()?;
@@ -286,10 +314,12 @@ impl WaveformCacheManager {
         // Cache Invalidation Rules:
         // 1. Format version must match
         // 2. File size must match
-        // 3. File SHA256 must match
-        // 4. Waveform data must be populated
+        // 3. File modification time (ms) must match exact recorded timestamp
+        // 4. File SHA256 must match
+        // 5. Waveform data must be populated
         if cached.metadata.format_version == WAVEFORM_CACHE_VERSION
             && cached.metadata.file_size == audio_meta.len()
+            && cached.metadata.modified_time_ms == current_mtime_ms
             && cached.metadata.file_sha256 == expected_sha256
             && !cached.overview.left.buckets.is_empty()
         {

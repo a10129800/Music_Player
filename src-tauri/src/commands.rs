@@ -457,6 +457,8 @@ pub fn get_flac_waveform_cmd(
 
     let audio_path = Path::new(&track.file_path);
     if !audio_path.exists() {
+        // Missing audio file: clear SQLite mirror immediately
+        let _ = state.db.update_track_waveform(&track.id, None);
         return Err(format!("Audio file not found at: {}", track.file_path));
     }
 
@@ -465,16 +467,24 @@ pub fn get_flac_waveform_cmd(
         return Ok(cached);
     }
 
-    // Cache miss or invalidated: decode and analyze streaming
-    let waveform_res = analyze_flac_waveform(audio_path, &track.sha256)
-        .map_err(|e| format!("FLAC waveform analysis failed: {}", e))?;
+    // Cache miss or invalidated: clear SQLite mirror so MiniPlayer does not show stale data
+    let _ = state.db.update_track_waveform(&track.id, None);
+
+    // Decode and analyze streaming
+    let waveform_res = match analyze_flac_waveform(audio_path, &track.sha256) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = state.db.update_track_waveform(&track.id, None);
+            return Err(format!("FLAC waveform analysis failed: {}", e));
+        }
+    };
 
     // Atomic cache write
     if let Err(e) = cache_mgr.save_cached(&track.id, &waveform_res) {
         eprintln!("Warning: Failed to save waveform cache: {}", e);
     }
 
-    // Sync overview to SQLite waveform_data column for quick indexing
+    // Sync overview to SQLite waveform_data column ONLY upon successful analysis
     if let Ok(overview_json) = serde_json::to_string(&waveform_res.overview) {
         let _ = state.db.update_track_waveform(&track.id, Some(&overview_json));
     }
@@ -501,15 +511,22 @@ pub fn reanalyze_flac_waveform_cmd(
 
     let audio_path = Path::new(&track.file_path);
     if !audio_path.exists() {
+        let _ = state.db.update_track_waveform(&track.id, None);
         return Err(format!("Audio file not found at: {}", track.file_path));
     }
 
     let cache_mgr = WaveformCacheManager::new(&state.app_data_dir);
-    // Explicitly invalidate existing cache
+    // Explicitly invalidate existing JSON cache
     cache_mgr.remove_cache(&track.id);
+    // Explicitly clear SQLite mirror
+    let _ = state.db.update_track_waveform(&track.id, None);
 
-    let waveform_res = analyze_flac_waveform(audio_path, &track.sha256)
-        .map_err(|e| format!("FLAC waveform re-analysis failed: {}", e))?;
+    let waveform_res = match analyze_flac_waveform(audio_path, &track.sha256) {
+        Ok(res) => res,
+        Err(e) => {
+            return Err(format!("FLAC waveform re-analysis failed: {}", e));
+        }
+    };
 
     if let Err(e) = cache_mgr.save_cached(&track.id, &waveform_res) {
         eprintln!("Warning: Failed to save waveform cache: {}", e);

@@ -194,6 +194,7 @@ export interface WaveformMetadata {
   format_version: number;
   file_sha256: string;
   file_size: number;
+  modified_time_ms: number;
   analyzed_at: string;
 }
 
