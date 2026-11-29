@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import React from 'react';
 import {
   Play,
   Pause,
@@ -19,7 +18,7 @@ import {
 } from 'lucide-react';
 import { useAudio } from '../../context/AudioContext';
 import { Language, translations } from '../../i18n';
-import { WaveformMultiRes, StereoWaveform } from '../../types';
+import { WaveformSeekBar } from './WaveformSeekBar';
 
 interface MiniPlayerProps {
   lang: Language;
@@ -66,13 +65,6 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
-
-  const handleSeekChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseFloat(e.target.value);
-    seek((val / 100) * duration);
-  };
-
   const cycleRepeat = () => {
     if (repeatMode === 'off') setRepeatMode('all');
     else if (repeatMode === 'all') setRepeatMode('one');
@@ -86,171 +78,22 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     setPlaybackRate(nextSpeed);
   };
 
-  const [overviewData, setOverviewData] = useState<StereoWaveform | null>(null);
-
-  // Non-blocking on-demand waveform analysis & strict clearing on track switch
-  useEffect(() => {
-    // Strictly clear stale waveforms when switching tracks
-    setOverviewData(null);
-
-    if (!currentTrack) return;
-
-    const isFlac =
-      currentTrack.format?.toUpperCase() === 'FLAC' ||
-      currentTrack.file_path?.toLowerCase().endsWith('.flac');
-
-    if (!isFlac) return;
-
-    // Fast path: if currentTrack already has cached waveform_data
-    if (currentTrack.waveform_data) {
-      try {
-        const parsed = JSON.parse(currentTrack.waveform_data);
-        if (parsed?.left?.buckets) {
-          setOverviewData(parsed);
-          return;
-        }
-      } catch {
-        // Fall back to IPC fetch
-      }
-    }
-
-    let isMounted = true;
-    const trackId = currentTrack.id;
-
-    // Non-blocking background fetch (deduplicated via backend cache)
-    invoke<WaveformMultiRes>('get_flac_waveform_cmd', {
-      trackId,
-      resolution: 'overview',
-    })
-      .then((res) => {
-        if (isMounted) {
-          setOverviewData(res.overview);
-        }
-      })
-      .catch((err) => {
-        console.warn('MiniPlayer waveform fetch error:', err);
-      });
-
-    return () => {
-      isMounted = false;
-    };
-  }, [currentTrack?.id]);
-
-  // Sample 48 bars for MiniPlayer scrub preview from real decoded waveform
-  // Uses window-pooled Peak & RMS hybrid envelope to prevent brickwall limiter saturation
-  const waveformBars: number[] = useMemo(() => {
-    if (overviewData?.left?.buckets && Array.isArray(overviewData.left.buckets)) {
-      const leftBuckets = overviewData.left.buckets;
-      const rightBuckets = overviewData.right?.buckets || leftBuckets;
-      const total = leftBuckets.length;
-      if (total === 0) return [];
-
-      const numBars = 48;
-      const windowSize = total / numBars;
-
-      // Pass 1: Aggregate window Peak and RMS energy across left/right channels
-      const windows: { peakMax: number; rmsAvg: number }[] = [];
-      let maxRMS = 0;
-
-      for (let k = 0; k < numBars; k++) {
-        const start = Math.floor(k * windowSize);
-        const end = Math.min(total, Math.floor((k + 1) * windowSize));
-        let peakMax = 0;
-        let rmsSum = 0;
-        let count = 0;
-
-        for (let j = start; j < end; j++) {
-          const p = Math.max(leftBuckets[j]?.peak ?? 0, rightBuckets[j]?.peak ?? 0);
-          const r = ((leftBuckets[j]?.rms ?? 0) + (rightBuckets[j]?.rms ?? 0)) / 2;
-          if (p > peakMax) peakMax = p;
-          rmsSum += r;
-          count++;
-        }
-
-        const rmsAvg = count > 0 ? rmsSum / count : 0;
-        if (rmsAvg > maxRMS) maxRMS = rmsAvg;
-        windows.push({ peakMax, rmsAvg });
-      }
-
-      // Pass 2: Perceptual hybrid envelope (20% transient peak + 80% normalized RMS loudness)
-      // Clamped between 12% (clearly visible baseline) and 100% (full height)
-      return windows.map((w) => {
-        const normRMS = maxRMS > 0 ? w.rmsAvg / maxRMS : 0;
-        const env = 0.20 * w.peakMax + 0.80 * normRMS;
-        return Math.max(12, Math.min(100, Math.round(env * 100)));
-      });
-    }
-    return [];
-  }, [overviewData]);
-
   return (
     <footer className="relative flex flex-col bg-slate-950/95 border-t border-slate-800/80 px-6 py-3 shrink-0 shadow-2xl z-30 select-none">
-      {/* Top Waveform / Progress Scrub Bar */}
+      {/* Top Waveform / Progress Scrub Bar (Unified with FullPlayer WaveformSeekBar) */}
       <div className="relative w-full flex items-center gap-3 mb-2 group">
         <span className="text-[11px] font-mono text-slate-400 w-10 text-right">
           {formatTime(currentTime)}
         </span>
 
-        {/* Waveform Visualization + Slider overlay */}
-        <div className="relative flex-1 h-6 flex items-center cursor-pointer">
-          {/* Fallback Progress Track (visible when no waveform bars) */}
-          {waveformBars.length === 0 && (
-            <div className="absolute inset-0 flex items-center">
-              <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full transition-all duration-75"
-                  style={{ width: `${progressPercent}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Mini Waveform preview: 48 slender amplitude bars with real dynamic contours */}
-          {waveformBars.length > 0 && (
-            <div className="absolute inset-0 flex items-center w-full h-full opacity-65 group-hover:opacity-90 transition">
-              {waveformBars.map((heightPercent, idx) => {
-                const isPast = (idx / waveformBars.length) * 100 <= progressPercent;
-                return (
-                  <div key={idx} className="flex-1 flex items-center justify-center h-full">
-                    <div
-                      className={`w-[3px] rounded-[1.5px] transition-all duration-75 ${
-                        isPast
-                          ? 'bg-gradient-to-t from-indigo-500 to-purple-400'
-                          : 'bg-slate-600/80 group-hover:bg-slate-500/90'
-                      }`}
-                      style={{ height: `${heightPercent}%` }}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* A-B loop indicators */}
-          {abLoop.a !== null && duration > 0 && (
-            <div
-              className="absolute top-0 bottom-0 w-0.5 bg-emerald-400 z-10"
-              style={{ left: `${(abLoop.a / duration) * 100}%` }}
-              title={`Point A: ${formatTime(abLoop.a)}`}
-            />
-          )}
-          {abLoop.b !== null && duration > 0 && (
-            <div
-              className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10"
-              style={{ left: `${(abLoop.b / duration) * 100}%` }}
-              title={`Point B: ${formatTime(abLoop.b)}`}
-            />
-          )}
-
-          {/* Real Range input */}
-          <input
-            type="range"
-            min="0"
-            max="100"
-            step="0.1"
-            value={progressPercent || 0}
-            onChange={handleSeekChange}
-            className="w-full h-1.5 opacity-0 group-hover:opacity-100 accent-indigo-500 z-20 cursor-pointer transition-opacity"
+        {/* Waveform Visualization + Seekbar */}
+        <div className="relative flex-1 h-6 flex items-center">
+          <WaveformSeekBar
+            track={currentTrack}
+            height={24}
+            compact
+            abLoop={abLoop}
+            className="rounded-lg border-slate-800/60"
           />
         </div>
 

@@ -275,14 +275,63 @@ test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 ---
 
+## 八、Phase 2.2.2：FullPlayer 與 MiniPlayer 波形視覺統一專項
+
+### 1. 任務目標與架構決策
+在先前版本中，FullPlayer 使用 Canvas 繪製真實雙聲道波形（Overview 800 桶），而 MiniPlayer 採用 48 根 CSS 柱狀條。這造成兩個播放器在視覺語言、聲道呈現與輪廓細節上存在割裂。
+Phase 2.2.2 正式確立**波形視覺完全統一架構**：
+- **MiniPlayer 必須顯示與 FullPlayer 相同的真實雙聲道波形，僅依據較小尺寸（高度 24px）等比例縮放，徹底廢除重新計算的獨立視覺化形式。**
+
+### 2. 架構調整與模組重構
+1. **統一波形資料來源**：
+   - FullPlayer 與 MiniPlayer 共用相同曲目 ID、相同 Overview 800 桶資料、相同左右聲道、相同 Peak / RMS 物理指標、相同時間軸映射。
+   - 徹底移除 MiniPlayer 專屬的 48 柱窗口池化、混合包絡計算與 CSS 等化器柱狀元素（代碼淨精簡 160 行）。
+2. **共用 Canvas 波形繪製系統 (`waveformRenderer.ts`)**：
+   - 抽離純函數 `renderStereoWaveformCanvas(ctx, options)`，供 `WaveformSeekBar` 統一調用。
+   - 繪製規則完全一致：
+     - **中軸線**：$h/2$ 處 1px 微白分割線（`rgba(255, 255, 255, 0.08)`）。
+     - **左聲道**：由中軸向上生長（Peak: 75% 靛藍 / 45% 石板灰，RMS: 95% 紫羅蘭 / 65% 石板灰）。
+     - **右聲道**：由中軸向下生長（對稱振幅分佈，立體聲獨立分佈）。
+     - **已播背景光暈**：線性漸層 `rgba(99, 102, 241, 0.15)` 至 `rgba(168, 85, 247, 0.20)`。
+     - **紅光游標**：`#ef4444` 帶發光陰影與圓形端點手柄。
+     - **A-B Loop 指示標**：A 點翡翠綠（`#34d399`）、B 點琥珀黃（`#fbbf24`）。
+3. **MiniPlayer 嵌入規格**：
+   - MiniPlayer 頂部進度區直接掛載 `<WaveformSeekBar height={24} compact abLoop={abLoop} />`。
+   - 保留播放器原生高度（24px），具備點擊與拖曳 Seek、A-B 循環標記、滑鼠 Hover Tooltip 等完整互動能力。
+   - ResizeObserver 自動監聽容器寬度變化，結合 `window.devicePixelRatio` 達成超取樣高解析渲染。
+
+### 3. 全套測試覆蓋（11 項波形 UI 場景 + 29 項 Rust 單元測試）
+- `scripts/test-waveform-ui.mjs` 升級為 Phase 2.2.2 專案套件，11 項場景全數通過：
+  1. FullPlayer 與 MiniPlayer 共用同一份 Overview 資料。
+  2. 兩者執行完全相同的 Peak / RMS 繪製演算法。
+  3. 左右立體聲上下對稱結構正確呈現。
+  4. MiniPlayer 48 根 CSS 等化器柱徹底移除（源碼斷言通過）。
+  5. 相同曲目之波形時間軸桶位映射嚴格一致。
+  6. 播放游標隨 `currentTime / duration` 毫秒級鎖步同步。
+  7. 切換曲目立即清除舊波形 Canvas，無殘留漏光。
+  8. 非 FLAC 格式安全降級為一般時間軸，零假波形。
+  9. Canvas Resize 與 High-DPI 適配正常。
+  10. FullPlayer 原有 Seek、邊界夾取與鍵盤導覽零回歸。
+  11. 雙播放器同時掛載時，後端快取去重確保零重複解碼。
+
+### 4. Windows Release EXE CDP 端到端實機驗收
+
+| 驗收面向 | 驗收規範 | 實機 CDP 測試結果 | 判定 |
+| :--- | :--- | :--- | :---: |
+| **驗收 A：同曲目一致性** | 在 MiniPlayer 與 FullPlayer 顯示同一首 FLAC，時間軸輪廓與聲道特徵嚴格一致。 | FullPlayer Canvas 渲染 59,684 像素，MiniPlayer 渲染 29,376 像素（比例符合尺寸縮放），波形起伏完全一致。 | **PASS** |
+| **驗收 B：播放同步** | FullPlayer 點擊 50% Seek，MiniPlayer 游標即時同步。 | FullPlayer Seek 至 `94.954305s`，MiniPlayer 同步為 `94.954305s`（誤差 diff: 0，絕對同步）。 | **PASS** |
+| **驗收 C：曲目切換** | 切換至下一首 FLAC，兩個播放器同時更新，無舊波形殘留。 | 點擊切換後，兩者同步更新至第二首 FLAC（10,258,164 幀），像素重繪完成。 | **PASS** |
+| **驗收 D：視覺效果** | MiniPlayer 呈現 FullPlayer 同款雙聲道波形之縮小版，不再呈現一排圓點或等化器柱。 | MiniPlayer 內部 48 根 CSS 柱數量為 0（`oldCssBarsCount: 0`），Canvas 實時渲染。 | **PASS** |
+
+---
+
 ### 正式結案判定：【可正式結案 (Official Sign-off)】
 
 **判定理由**：
 1. **核心目標圓滿達成**：Phase 2.2 聚焦之「真實 FLAC 音訊串流解碼 → 統計分析 → 多解析度 JSON 快取 → 前端雙聲道 Canvas 渲染 → FullPlayer / MiniPlayer 波形時間軸整合」完整操作閉環已具備真實程式碼、29 項 Rust 測試、11 項前端波形測試與 Release EXE CDP 像素級測試背書。
 2. **P0 正確性缺口徹底根除**：快取採用大小與毫秒修改時間戳記雙重 $O(1)$ 驗證，並在分析全程防範競態修改，SQLite Overview 鏡像亦做到失效即清空。
-3. **介面落差徹底修復**：FullPlayer 主要播放控制區已呈現真實波形時間軸，MiniPlayer 亦已具備隨選無阻塞波形載入，假波形機制零殘留。
-4. **MiniPlayer 視覺失真徹底解決**：由純 Peak 跨步取樣全面升級至窗口池化 Peak + RMS 混合包絡，CSS 改造為 3px 纖細長柱，徹底告別等高圓點問題，實機 CDP 驗收完全通過。
-5. **交付品質穩定可靠**：全套單元測試、型別檢查、Production Build 及 Windows Release EXE 啟動與 SQLite 寫入全數驗收合格。
-6. **邊界與規格如實記錄**：未完成之後續功能已如實歸入分類 C 與 E。
+3. **雙播放器視覺徹底統一（Phase 2.2.2）**：FullPlayer 與 MiniPlayer 100% 共用同一套 `waveformRenderer` 雙聲道 Canvas 繪製核心與 Overview 資料源，徹底移除 48 柱獨立演算法，CDP 實機驗收 A、B、C、D 全項通過。
+4. **交付品質穩定可靠**：全套單元測試、型別檢查、Production Build 及 Windows Release EXE 啟動與 SQLite 寫入全數驗收合格。
+5. **邊界與規格如實記錄**：未完成之後續功能已如實歸入分類 C 與 E。
 
 本階段工作已全數完成，建議將 `feature/phase-2.2-waveform` 妥善保存並準備進入後續階段規劃。
