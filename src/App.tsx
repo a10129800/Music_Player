@@ -12,8 +12,17 @@ import {
   Track,
   WorkspaceConfig,
 } from './types';
-import { Language } from './i18n';
-import { AudioProvider } from './context/AudioContext';
+import { Language, translations } from './i18n';
+import { AudioProvider, useAudio } from './context/AudioContext';
+import {
+  sharedNowPlayingCoverStore,
+  syncNowPlayingCoverStoreVersion,
+} from './hooks/useNowPlayingCover';
+import { buildBatchKeepMetadataFields } from './utils/trackMetadataEdit';
+import {
+  resolveSyncedGlobalQueryOnSuccess,
+  shouldTriggerGlobalTrackLoad,
+} from './utils/albumBrowserState';
 
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
@@ -22,6 +31,7 @@ import { FullPlayer } from './components/player/FullPlayer';
 
 import { OverviewView } from './components/views/OverviewView';
 import { AllMusicView } from './components/views/AllMusicView';
+import { AlbumsView } from './components/views/AlbumsView';
 import { FoldersView } from './components/views/FoldersView';
 import { PlaylistsView } from './components/views/PlaylistsView';
 import { FavoritesView } from './components/views/FavoritesView';
@@ -35,7 +45,14 @@ import { SettingsView } from './components/views/SettingsView';
 import { TrackDetailModal } from './components/modals/TrackDetailModal';
 import { ImportModal } from './components/modals/ImportModal';
 
-export function App() {
+function AppShell() {
+  const {
+    syncTrackMetadata,
+    syncTrackFavorite,
+    handleTracksDeleted,
+    resetPlaybackForRestore,
+    refreshPlaybackFromDatabase,
+  } = useAudio();
   const [currentView, setCurrentView] = useState<NavView>('overview');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light' | 'system'>('dark');
@@ -55,7 +72,13 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [trackLoadError, setTrackLoadError] = useState<string | null>(null);
   const [isTrackLoading, setIsTrackLoading] = useState(false);
+  const [libraryVersion, setLibraryVersion] = useState(0);
   const searchRequestIdRef = useRef(0);
+  const lastSyncedGlobalQueryRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    syncNowPlayingCoverStoreVersion(sharedNowPlayingCoverStore, libraryVersion);
+  }, [libraryVersion]);
 
   // Modals state
   const [detailTrack, setDetailTrack] = useState<Track | null>(null);
@@ -78,12 +101,21 @@ export function App() {
     // 1. Independent Core Track Loading
     setIsTrackLoading(true);
     setTrackLoadError(null);
+    if (overrideQuery === undefined) {
+      setLibraryVersion((v) => v + 1);
+    }
     invoke<Track[]>('get_tracks', {
       keyword: query.trim() || null,
     })
       .then((tList) => {
         // Prevent stale search response from overwriting newer query
         if (currentReqId === searchRequestIdRef.current) {
+          lastSyncedGlobalQueryRef.current = resolveSyncedGlobalQueryOnSuccess(
+            currentReqId,
+            searchRequestIdRef.current,
+            query,
+            lastSyncedGlobalQueryRef.current
+          );
           setTracks(tList);
           setTrackLoadError(null);
         }
@@ -134,20 +166,27 @@ export function App() {
   };
 
   useEffect(() => {
-    loadData(searchQuery);
-  }, [searchQuery]);
+    if (shouldTriggerGlobalTrackLoad(currentView, searchQuery, lastSyncedGlobalQueryRef.current)) {
+      loadData(searchQuery);
+    }
+  }, [searchQuery, currentView]);
 
   // Favorites toggle
   const handleToggleFavorite = async (trackId: string, current: boolean) => {
     try {
-      await invoke('set_favorite', { trackId, isFavorite: !current });
+      const nextFavorite = !current;
+      await invoke('set_favorite', { trackId, isFavorite: nextFavorite });
       setTracks((prev) =>
-        prev.map((t) => (t.id === trackId ? { ...t, is_favorite: !current } : t))
+        prev.map((t) => (t.id === trackId ? { ...t, is_favorite: nextFavorite } : t))
       );
+      setDetailTrack((prev) =>
+        prev && prev.id === trackId ? { ...prev, is_favorite: nextFavorite } : prev
+      );
+      syncTrackFavorite(trackId, nextFavorite);
       if (stats) {
         setStats({
           ...stats,
-          total_favorites: stats.total_favorites + (!current ? 1 : -1),
+          total_favorites: stats.total_favorites + (nextFavorite ? 1 : -1),
         });
       }
     } catch (e) {
@@ -163,14 +202,17 @@ export function App() {
     try {
       await invoke('delete_track', { id: trackId });
       setTracks((prev) => prev.filter((t) => t.id !== trackId));
+      setDetailTrack((prev) => (prev && prev.id === trackId ? null : prev));
+      handleTracksDeleted([trackId]);
       loadData();
     } catch (e) {
       console.error('Failed to delete track record:', e);
     }
   };
 
-  // Batch delete tracks
+  // Batch delete tracks (handles partial failures cleanly)
   const handleBatchDelete = async (trackIds: string[]) => {
+    if (trackIds.length === 0) return;
     if (
       !window.confirm(
         `確定要從音樂庫批次移除選取的 ${trackIds.length} 首曲目紀錄嗎？\n注意：這只會移除軟體管理紀錄，不會刪除您的實體原始音檔。`
@@ -178,43 +220,92 @@ export function App() {
     ) {
       return;
     }
-    try {
-      await Promise.all(trackIds.map((id) => invoke('delete_track', { id })));
-      setTracks((prev) => prev.filter((t) => !trackIds.includes(t.id)));
+    const results = await Promise.allSettled(
+      trackIds.map((id) =>
+        invoke('delete_track', { id }).then(
+          () => ({ id, ok: true as const }),
+          (err) => ({ id, ok: false as const, error: String(err) })
+        )
+      )
+    );
+
+    const succeededIds: string[] = [];
+    const failedErrors: string[] = [];
+    for (const res of results) {
+      if (res.status === 'fulfilled') {
+        if (res.value.ok) {
+          succeededIds.push(res.value.id);
+        } else {
+          failedErrors.push(res.value.error);
+        }
+      } else {
+        failedErrors.push(String(res.reason));
+      }
+    }
+
+    if (succeededIds.length > 0) {
+      const deletedSet = new Set(succeededIds);
+      setTracks((prev) => prev.filter((t) => !deletedSet.has(t.id)));
+      setDetailTrack((prev) => (prev && deletedSet.has(prev.id) ? null : prev));
+      handleTracksDeleted(succeededIds);
       loadData();
-    } catch (e) {
-      console.error('Batch delete failed:', e);
+    }
+
+    if (failedErrors.length > 0) {
+      console.error('Batch delete encountered failures:', failedErrors);
+      const tPlayer = translations[lang].player;
+      if (succeededIds.length > 0) {
+        alert(tPlayer.batchDeletePartialError(succeededIds.length, failedErrors.length, failedErrors[0]));
+      } else {
+        alert(tPlayer.batchDeleteFailedError(failedErrors[0]));
+      }
     }
   };
 
   // Batch update material type
   const handleBatchUpdateMaterial = async (trackIds: string[], materialType: string) => {
-    try {
-      await Promise.all(
-        trackIds.map((id) => {
-          const t = tracks.find((tr) => tr.id === id);
-          if (!t) return Promise.resolve();
-          return invoke('update_track_metadata', {
-            id,
-            title: t.title,
-            artist: t.artist,
-            album: t.album,
-            materialType,
-            source: t.source,
-            licenseType: t.license_type,
-            licenseUrl: t.license_url,
-            licenseProof: t.license_proof,
-            aiTool: t.ai_tool,
-            aiPrompt: t.ai_prompt,
-            aiDate: t.ai_date,
-            rating: t.rating,
-            notes: t.notes,
-          });
-        })
-      );
+    const keepFields = buildBatchKeepMetadataFields();
+    const results = await Promise.allSettled(
+      trackIds.map((id) => {
+        const t = tracks.find((tr) => tr.id === id);
+        if (!t) return Promise.resolve<Track | null>(null);
+        return invoke<Track>('update_track_metadata', {
+          id,
+          title: t.title,
+          artist: t.artist,
+          album: keepFields.album,
+          albumArtist: keepFields.albumArtist,
+          trackNumber: keepFields.trackNumber,
+          discNumber: keepFields.discNumber,
+          releaseYear: keepFields.releaseYear,
+          materialType,
+          source: t.source,
+          licenseType: t.license_type,
+          licenseUrl: t.license_url,
+          licenseProof: t.license_proof,
+          aiTool: t.ai_tool,
+          aiPrompt: t.ai_prompt,
+          aiDate: t.ai_date,
+          rating: t.rating,
+          notes: t.notes,
+        });
+      })
+    );
+
+    const updatedTracks: Track[] = [];
+    for (const res of results) {
+      if (res.status === 'fulfilled' && res.value) {
+        updatedTracks.push(res.value);
+      } else if (res.status === 'rejected') {
+        console.error('Batch update material item failed:', res.reason);
+      }
+    }
+
+    if (updatedTracks.length > 0) {
+      for (const updated of updatedTracks) {
+        syncTrackMetadata(updated);
+      }
       loadData();
-    } catch (e) {
-      console.error('Batch update material failed:', e);
     }
   };
 
@@ -305,6 +396,7 @@ export function App() {
           isRecursive: true,
           copyImport: false,
         });
+        await refreshPlaybackFromDatabase();
         loadData();
       }
     } catch (e) {
@@ -322,6 +414,7 @@ export function App() {
         isRecursive,
         copyImport: false,
       });
+      await refreshPlaybackFromDatabase();
       loadData();
     } catch (e) {
       console.error('Rescan error:', e);
@@ -354,8 +447,10 @@ export function App() {
     }
     try {
       await invoke('restore_backup_cmd', { backupFilePath: filePath });
-      alert('還原成功！系統將重新載入音樂庫資料。');
+      resetPlaybackForRestore();
+      setDetailTrack(null);
       loadData();
+      alert('還原成功！系統將重新載入音樂庫資料。');
     } catch (e) {
       alert(`還原失敗: ${String(e)}`);
     }
@@ -369,6 +464,7 @@ export function App() {
         'verify_integrity_cmd'
       );
       setIntegrityResult(res);
+      await refreshPlaybackFromDatabase();
       loadData();
     } catch (e) {
       console.error('Integrity check failed:', e);
@@ -380,7 +476,6 @@ export function App() {
   const favoritesCount = tracks.filter((t) => t.is_favorite).length;
 
   return (
-    <AudioProvider>
       <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 select-none">
         {/* Left: Sidebar Navigation */}
         <Sidebar
@@ -441,6 +536,13 @@ export function App() {
                 lang={lang}
                 trackLoadError={trackLoadError}
                 onRetry={() => loadData()}
+              />
+            )}
+            {currentView === 'albums' && (
+              <AlbumsView
+                lang={lang}
+                libraryVersion={libraryVersion}
+                isGlobalOverlayOpen={showImportModal || Boolean(detailTrack)}
               />
             )}
             {currentView === 'folders' && (
@@ -525,6 +627,8 @@ export function App() {
             onUpdateTrack={(updated) => {
               setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
               setDetailTrack(updated);
+              setLibraryVersion((v) => v + 1);
+              syncTrackMetadata(updated);
             }}
             lang={lang}
           />
@@ -535,6 +639,7 @@ export function App() {
           <ImportModal
             onClose={() => setShowImportModal(false)}
             onImportComplete={() => {
+              void refreshPlaybackFromDatabase();
               loadData();
               setShowImportModal(false);
             }}
@@ -542,6 +647,13 @@ export function App() {
           />
         )}
       </div>
+  );
+}
+
+export function App() {
+  return (
+    <AudioProvider>
+      <AppShell />
     </AudioProvider>
   );
 }

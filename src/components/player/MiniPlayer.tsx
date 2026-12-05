@@ -6,18 +6,20 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
-  Repeat,
-  Repeat1,
   Shuffle,
   Sliders,
   Maximize2,
   ListMusic,
-  Gauge,
   Sparkles,
   Bookmark,
+  AlertCircle,
+  X,
 } from 'lucide-react';
 import { useAudio } from '../../context/AudioContext';
+import { useNowPlayingCover } from '../../hooks/useNowPlayingCover';
 import { Language, translations } from '../../i18n';
+import { formatPlaybackErrorMessage } from '../../utils/playbackController';
+import { RepeatModeButton } from './RepeatModeButton';
 import { WaveformSeekBar } from './WaveformSeekBar';
 
 interface MiniPlayerProps {
@@ -32,20 +34,19 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     duration,
     volume,
     isMuted,
-    playbackRate,
     repeatMode,
     isShuffle,
     abLoop,
     eqEnabled,
     bitPerfectMode,
     volumeNormalization,
+    playbackError,
     togglePlay,
     seek,
     nextTrack,
     prevTrack,
     setVolume,
     toggleMute,
-    setPlaybackRate,
     setRepeatMode,
     toggleShuffle,
     setAbPointA,
@@ -54,9 +55,12 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     toggleEq,
     toggleBitPerfect,
     setIsExpanded,
+    clearPlaybackError,
   } = useAudio();
 
   const t = translations[lang];
+  const artworkUrl = useNowPlayingCover(currentTrack);
+  const playbackErrorMessage = formatPlaybackErrorMessage(playbackError, t.player);
 
   const formatTime = (secs: number) => {
     if (isNaN(secs) || secs < 0) return '00:00';
@@ -65,21 +69,30 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  const cycleRepeat = () => {
-    if (repeatMode === 'off') setRepeatMode('all');
-    else if (repeatMode === 'all') setRepeatMode('one');
-    else setRepeatMode('off');
-  };
-
-  const cycleSpeed = () => {
-    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
-    const curIdx = speeds.indexOf(playbackRate);
-    const nextSpeed = speeds[(curIdx + 1) % speeds.length];
-    setPlaybackRate(nextSpeed);
-  };
-
   return (
     <footer className="relative flex flex-col bg-slate-950/95 border-t border-slate-800/80 px-6 py-3 shrink-0 shadow-2xl z-30 select-none">
+      {playbackErrorMessage && (
+        <div
+          role="alert"
+          className="mb-2 flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span className="truncate" title={playbackErrorMessage}>
+              {playbackErrorMessage}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={clearPlaybackError}
+            className="p-0.5 rounded-md text-rose-300 hover:text-white hover:bg-rose-500/20 transition shrink-0"
+            title={t.player.dismissError}
+            aria-label={t.player.dismissError}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {/* Top Waveform / Progress Scrub Bar (Unified with FullPlayer WaveformSeekBar) */}
       <div className="relative w-full flex items-center gap-3 mb-2 group">
         <span className="text-[11px] font-mono text-slate-400 w-10 text-right">
@@ -103,13 +116,13 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
       </div>
 
       {/* Main Controls Row */}
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex items-center justify-between gap-2 sm:gap-4">
         {/* Left: Track Info & Artwork */}
-        <div className="flex items-center gap-3 w-72 max-w-[28%] shrink-0">
+        <div className="flex items-center gap-3 w-56 xl:w-72 max-w-[26%] min-w-0">
           <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-slate-900 border border-slate-800 shrink-0 shadow-inner flex items-center justify-center">
-            {currentTrack?.cover_path ? (
+            {artworkUrl ? (
               <img
-                src={currentTrack.cover_path}
+                src={artworkUrl}
                 alt="Artwork"
                 className="w-full h-full object-cover"
               />
@@ -119,7 +132,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
               </div>
             )}
           </div>
-          <div className="flex flex-col overflow-hidden">
+          <div className="flex flex-col min-w-0 overflow-hidden">
             <span
               className="text-sm font-semibold text-white truncate cursor-pointer hover:underline"
               onClick={() => setIsExpanded(true)}
@@ -130,7 +143,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
             <div className="flex items-center gap-2 text-xs text-slate-400">
               <span className="truncate">{currentTrack?.artist || 'Unknown Artist'}</span>
               {currentTrack?.format && (
-                <span className="text-[10px] px-1.5 py-0.2 rounded font-mono font-medium bg-slate-800 text-indigo-300">
+                <span className="text-[10px] px-1.5 py-0.2 rounded font-mono font-medium bg-slate-800 text-indigo-300 shrink-0">
                   {currentTrack.format}
                 </span>
               )}
@@ -139,11 +152,11 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
         </div>
 
         {/* Center: Playback Controls */}
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 lg:gap-3 shrink-0">
           {/* Shuffle */}
           <button
             onClick={toggleShuffle}
-            className={`p-2 rounded-lg transition ${
+            className={`p-2 rounded-lg transition shrink-0 ${
               isShuffle ? 'text-indigo-400 bg-indigo-500/10' : 'text-slate-400 hover:text-white'
             }`}
             title="隨機播放"
@@ -154,7 +167,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
           {/* Previous */}
           <button
             onClick={prevTrack}
-            className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 active:scale-95 transition"
+            className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 active:scale-95 transition shrink-0"
             title="上一首"
           >
             <SkipBack className="w-5 h-5" />
@@ -164,7 +177,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
           <button
             onClick={togglePlay}
             disabled={!currentTrack}
-            className="p-3.5 rounded-2xl bg-gradient-to-tr from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white shadow-lg shadow-indigo-500/25 active:scale-95 transition disabled:opacity-50"
+            className="p-3.5 rounded-2xl bg-gradient-to-tr from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white shadow-lg shadow-indigo-500/25 active:scale-95 transition disabled:opacity-50 shrink-0"
             title={isPlaying ? '暫停' : '播放'}
           >
             {isPlaying ? (
@@ -177,28 +190,18 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
           {/* Next */}
           <button
             onClick={nextTrack}
-            className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 active:scale-95 transition"
+            className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 active:scale-95 transition shrink-0"
             title="下一首"
           >
             <SkipForward className="w-5 h-5" />
           </button>
 
           {/* Repeat */}
-          <button
-            onClick={cycleRepeat}
-            className={`p-2 rounded-lg transition ${
-              repeatMode !== 'off'
-                ? 'text-indigo-400 bg-indigo-500/10'
-                : 'text-slate-400 hover:text-white'
-            }`}
-            title={`循環模式: ${repeatMode}`}
-          >
-            {repeatMode === 'one' ? <Repeat1 className="w-4 h-4" /> : <Repeat className="w-4 h-4" />}
-          </button>
+          <RepeatModeButton mode={repeatMode} onChange={setRepeatMode} variant="mini" />
         </div>
 
-        {/* Right: Advanced Controls (A-B loop, Speed, EQ, Bit-perfect, Volume, Expand) */}
-        <div className="flex items-center gap-3">
+        {/* Right: Advanced Controls (A-B loop, EQ, Bit-perfect, Volume, Expand) */}
+        <div className="flex items-center gap-2 lg:gap-3 shrink-0">
           {/* A-B Loop Button */}
           <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs">
             <button
@@ -229,16 +232,6 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({ lang }) => {
               </button>
             )}
           </div>
-
-          {/* Speed Toggle */}
-          <button
-            onClick={cycleSpeed}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 hover:text-white hover:border-slate-700"
-            title="變更播放速度"
-          >
-            <Gauge className="w-3.5 h-3.5 text-indigo-400" />
-            <span>{playbackRate}x</span>
-          </button>
 
           {/* EQ Toggle */}
           <button

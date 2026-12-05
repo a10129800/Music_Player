@@ -5,13 +5,10 @@ import {
   Pause,
   SkipBack,
   SkipForward,
-  Repeat,
-  Repeat1,
   Shuffle,
   Sliders,
   Volume2,
   VolumeX,
-  Gauge,
   ListMusic,
   FileText,
   Info,
@@ -21,10 +18,15 @@ import {
   Minimize,
   Check,
   Trash2,
+  AlertCircle,
+  X,
 } from 'lucide-react';
-import { useAudio } from '../../context/AudioContext';
+import { EqPresetName, useAudio } from '../../context/AudioContext';
+import { useNowPlayingCover } from '../../hooks/useNowPlayingCover';
 import { Language, translations } from '../../i18n';
+import { formatPlaybackErrorMessage } from '../../utils/playbackController';
 import { Track } from '../../types';
+import { RepeatModeButton } from './RepeatModeButton';
 import { WaveformView } from './WaveformView';
 import { WaveformSeekBar } from './WaveformSeekBar';
 
@@ -40,7 +42,6 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
     duration,
     volume,
     isMuted,
-    playbackRate,
     repeatMode,
     isShuffle,
     queue,
@@ -50,26 +51,30 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
     bitPerfectMode,
     isExpanded,
     isFullScreen,
+    playbackError,
     togglePlay,
     seek,
     nextTrack,
     prevTrack,
     setVolume,
     toggleMute,
-    setPlaybackRate,
     setRepeatMode,
     toggleShuffle,
     setEqGain,
+    applyEqPreset,
     toggleEq,
     toggleBitPerfect,
     setIsExpanded,
     setIsFullScreen,
-    playTrack,
+    playQueueIndex,
     removeFromQueue,
+    clearPlaybackError,
   } = useAudio();
 
   const [activeTab, setActiveTab] = useState<'visualizer' | 'eq' | 'queue' | 'meta' | 'lyrics'>('visualizer');
   const t = translations[lang];
+  const artworkUrl = useNowPlayingCover(currentTrack);
+  const playbackErrorMessage = formatPlaybackErrorMessage(playbackError, t.player);
 
   if (!isExpanded) return null;
 
@@ -81,18 +86,10 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
   };
 
   const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const isEqActive = eqEnabled && !bitPerfectMode;
 
-  const applyPreset = (preset: 'flat' | 'bass' | 'vocal' | 'treble') => {
-    const presets: Record<string, number[]> = {
-      flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      bass: [6, 5, 4, 2, 0, 0, 0, 0, 1, 1],
-      vocal: [-2, -1, 0, 3, 5, 4, 3, 1, 0, 0],
-      treble: [-1, -1, 0, 0, 1, 2, 4, 5, 6, 7],
-    };
-    const gains = presets[preset];
-    if (gains) {
-      gains.forEach((g, idx) => setEqGain(idx, g));
-    }
+  const applyPreset = (preset: EqPresetName) => {
+    applyEqPreset(preset);
   };
 
   return (
@@ -130,13 +127,35 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
       </div>
 
       {/* Main Body */}
+      {playbackErrorMessage && (
+        <div
+          role="alert"
+          className="mt-3 flex items-center justify-between gap-3 px-4 py-2 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="truncate" title={playbackErrorMessage}>
+              {playbackErrorMessage}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={clearPlaybackError}
+            className="p-1 rounded-lg text-rose-300 hover:text-white hover:bg-rose-500/20 transition shrink-0"
+            title={t.player.dismissError}
+            aria-label={t.player.dismissError}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
       <div className="flex-1 flex flex-col md:flex-row gap-8 py-6 overflow-hidden">
         {/* Left: Album Artwork & Track Details */}
         <div className="flex-1 flex flex-col items-center justify-center p-4">
           <div className="relative w-72 h-72 md:w-80 md:h-80 rounded-3xl overflow-hidden bg-slate-900 border border-slate-800 shadow-2xl shadow-indigo-950/40 group flex items-center justify-center">
-            {currentTrack?.cover_path ? (
+            {artworkUrl ? (
               <img
-                src={currentTrack.cover_path}
+                src={artworkUrl}
                 alt="Artwork"
                 className="w-full h-full object-cover"
               />
@@ -235,19 +254,28 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
 
             {activeTab === 'eq' && (
               <div className="h-full flex flex-col justify-between">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
+                      disabled={bitPerfectMode}
                       onClick={toggleEq}
-                      className={`px-3 py-1 rounded-lg text-xs font-medium border ${
-                        eqEnabled ? 'bg-indigo-600 text-white border-indigo-500' : 'bg-slate-800 text-slate-400 border-slate-700'
+                      className={`px-3 py-1 rounded-lg text-xs font-medium border transition disabled:opacity-60 disabled:cursor-not-allowed ${
+                        isEqActive
+                          ? 'bg-indigo-600 text-white border-indigo-500'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
                       }`}
                     >
-                      {eqEnabled ? 'EQ 已啟用' : 'EQ 已旁路 (Bypass)'}
+                      {bitPerfectMode
+                        ? 'EQ 已旁路 (無損直通中)'
+                        : eqEnabled
+                          ? 'EQ 已啟用'
+                          : 'EQ 已旁路 (Bypass)'}
                     </button>
                     <button
+                      type="button"
                       onClick={toggleBitPerfect}
-                      className={`px-3 py-1 rounded-lg text-xs font-mono font-medium border ${
+                      className={`px-3 py-1 rounded-lg text-xs font-mono font-medium border transition ${
                         bitPerfectMode ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-slate-800 text-slate-400 border-slate-700'
                       }`}
                     >
@@ -256,49 +284,53 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => applyPreset('flat')}
-                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-                    >
-                      Flat
-                    </button>
-                    <button
-                      onClick={() => applyPreset('bass')}
-                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-                    >
-                      Bass+
-                    </button>
-                    <button
-                      onClick={() => applyPreset('vocal')}
-                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-                    >
-                      Vocal
-                    </button>
-                    <button
-                      onClick={() => applyPreset('treble')}
-                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-                    >
-                      Treble+
-                    </button>
+                    {(['flat', 'bass', 'vocal', 'treble'] as const).map((preset) => {
+                      const label =
+                        preset === 'flat'
+                          ? 'Flat'
+                          : preset === 'bass'
+                            ? 'Bass+'
+                            : preset === 'vocal'
+                              ? 'Vocal'
+                              : 'Treble+';
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          disabled={bitPerfectMode}
+                          onClick={() => applyPreset(preset)}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] text-slate-300 transition"
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                <div className="flex-1 flex items-center justify-between gap-2 px-2">
+                <div className="flex-1 flex items-center justify-between gap-1 px-2">
                   {eqBands.map((band, idx) => (
-                    <div key={band.freq} className="flex-1 flex flex-col items-center gap-2 h-48">
-                      <span className="text-[10px] font-mono text-indigo-400">
+                    <div key={band.freq} className="flex-1 min-w-0 flex flex-col items-center justify-center gap-2 h-48">
+                      <span
+                        className={`text-[10px] font-mono ${
+                          isEqActive ? 'text-indigo-400' : 'text-slate-500'
+                        }`}
+                      >
                         {band.gain > 0 ? `+${band.gain}` : band.gain}dB
                       </span>
-                      <input
-                        type="range"
-                        min="-12"
-                        max="12"
-                        step="1"
-                        value={band.gain}
-                        disabled={bitPerfectMode || !eqEnabled}
-                        onChange={(e) => setEqGain(idx, parseFloat(e.target.value))}
-                        className="h-32 -rotate-90 my-auto accent-indigo-500 bg-slate-800 cursor-pointer disabled:opacity-40"
-                      />
+                      <div className="relative h-32 w-8 flex items-center justify-center shrink-0">
+                        <input
+                          type="range"
+                          min="-12"
+                          max="12"
+                          step="1"
+                          value={band.gain}
+                          disabled={!isEqActive}
+                          aria-label={`${band.freq}Hz`}
+                          onChange={(e) => setEqGain(idx, parseFloat(e.target.value))}
+                          className="w-32 h-5 -rotate-90 shrink-0 accent-indigo-500 bg-transparent cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        />
+                      </div>
                       <span className="text-[10px] font-mono text-slate-400">
                         {band.freq >= 1000 ? `${band.freq / 1000}k` : band.freq}
                       </span>
@@ -321,7 +353,7 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
                   >
                     <div
                       className="flex items-center gap-3 flex-1 overflow-hidden cursor-pointer"
-                      onClick={() => playTrack(track)}
+                      onClick={() => playQueueIndex(idx)}
                     >
                       <span className="w-5 text-slate-500 font-mono text-center">
                         {idx + 1}
@@ -409,10 +441,10 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
           </span>
         </div>
 
-        <div className="flex items-center justify-center gap-4">
+        <div className="flex items-center justify-center gap-2.5 sm:gap-4">
           <button
             onClick={toggleShuffle}
-            className={`p-2.5 rounded-xl transition ${
+            className={`p-2.5 rounded-xl transition shrink-0 ${
               isShuffle ? 'text-indigo-400 bg-indigo-500/10' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -420,30 +452,23 @@ export const FullPlayer: React.FC<FullPlayerProps> = ({ lang }) => {
           </button>
           <button
             onClick={prevTrack}
-            className="p-3 rounded-2xl bg-slate-900 border border-slate-800 text-white hover:bg-slate-800 transition"
+            className="p-3 rounded-2xl bg-slate-900 border border-slate-800 text-white hover:bg-slate-800 transition shrink-0"
           >
             <SkipBack className="w-6 h-6" />
           </button>
           <button
             onClick={togglePlay}
-            className="p-5 rounded-3xl bg-gradient-to-tr from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white shadow-xl shadow-indigo-500/30 active:scale-95 transition"
+            className="p-5 rounded-3xl bg-gradient-to-tr from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white shadow-xl shadow-indigo-500/30 active:scale-95 transition shrink-0"
           >
             {isPlaying ? <Pause className="w-7 h-7 fill-current" /> : <Play className="w-7 h-7 fill-current translate-x-0.5" />}
           </button>
           <button
             onClick={nextTrack}
-            className="p-3 rounded-2xl bg-slate-900 border border-slate-800 text-white hover:bg-slate-800 transition"
+            className="p-3 rounded-2xl bg-slate-900 border border-slate-800 text-white hover:bg-slate-800 transition shrink-0"
           >
             <SkipForward className="w-6 h-6" />
           </button>
-          <button
-            onClick={() => setRepeatMode(repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off')}
-            className={`p-2.5 rounded-xl transition ${
-              repeatMode !== 'off' ? 'text-indigo-400 bg-indigo-500/10' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            {repeatMode === 'one' ? <Repeat1 className="w-5 h-5" /> : <Repeat className="w-5 h-5" />}
-          </button>
+          <RepeatModeButton mode={repeatMode} onChange={setRepeatMode} variant="full" />
         </div>
       </div>
     </div>

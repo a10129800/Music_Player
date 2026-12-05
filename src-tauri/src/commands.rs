@@ -54,7 +54,11 @@ pub fn update_track_metadata(
     id: String,
     title: String,
     artist: Option<String>,
-    album: Option<String>,
+    album: MetadataFieldPatch<String>,
+    album_artist: MetadataFieldPatch<String>,
+    track_number: MetadataFieldPatch<u32>,
+    disc_number: MetadataFieldPatch<u32>,
+    release_year: MetadataFieldPatch<u32>,
     material_type: String,
     source: String,
     license_type: String,
@@ -65,25 +69,30 @@ pub fn update_track_metadata(
     ai_date: Option<String>,
     rating: i32,
     notes: Option<String>,
-) -> Result<(), String> {
-    state.db
-        .update_track_metadata(
-            &id,
-            &title,
-            artist.as_deref(),
-            album.as_deref(),
-            &material_type,
-            &source,
-            &license_type,
-            license_url.as_deref(),
-            license_proof.as_deref(),
-            ai_tool.as_deref(),
-            ai_prompt.as_deref(),
-            ai_date.as_deref(),
-            rating,
-            notes.as_deref(),
-        )
-        .map_err(|e| e.to_string())
+) -> Result<Track, String> {
+    let patch = TrackMetadataPatch {
+        album,
+        album_artist,
+        track_number,
+        disc_number,
+        release_year,
+    };
+    state.db.update_track_metadata_with_patch(
+        &id,
+        &title,
+        artist.as_deref(),
+        &patch,
+        &material_type,
+        &source,
+        &license_type,
+        license_url.as_deref(),
+        license_proof.as_deref(),
+        ai_tool.as_deref(),
+        ai_prompt.as_deref(),
+        ai_date.as_deref(),
+        rating,
+        notes.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -143,11 +152,14 @@ pub fn execute_write_back(
     let new_sha = safe_write_back(path, &title, artist.as_deref(), album.as_deref())?;
 
     // Update SQLite SHA-256 and metadata
-    let conn = state.db.conn.lock().unwrap();
-    conn.execute(
-        "UPDATE tracks SET sha256 = ?1, title = ?2, artist = ?3, album = ?4, updated_at = ?5 WHERE id = ?6",
-        rusqlite::params![new_sha, title, artist, album, chrono::Local::now().to_rfc3339(), track_id],
-    ).map_err(|e| e.to_string())?;
+    {
+        let conn = state.db.lock_conn().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE tracks SET sha256 = ?1, title = ?2, artist = ?3, album = ?4, updated_at = ?5 WHERE id = ?6",
+            rusqlite::params![new_sha, title, artist, album, chrono::Local::now().to_rfc3339(), track_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    state.db.invalidate_library_cache();
 
     Ok(new_sha)
 }
@@ -426,24 +438,9 @@ pub fn restore_backup_cmd(
     state: State<AppState>,
     backup_file_path: String,
 ) -> Result<String, String> {
-    let src = Path::new(&backup_file_path);
-    if !src.exists() {
-        return Err(format!("Backup file not found: {}", backup_file_path));
-    }
-
-    // Safety: Create pre-restore snapshot of current database
-    let pre_restore = state.app_data_dir.join("pre_restore_backup.db");
-    fs::copy(&state.db.db_path, &pre_restore).ok();
-
-    // Verify target file is a valid sqlite file
-    if let Err(e) = rusqlite::Connection::open(src) {
-        return Err(format!("Invalid backup database file: {}", e));
-    }
-
-    // Replace DB
-    fs::copy(src, &state.db.db_path).map_err(|e| format!("Failed to restore database: {}", e))?;
-
-    Ok("Restore completed successfully".to_string())
+    state
+        .db
+        .restore_from_backup(Path::new(&backup_file_path), &state.app_data_dir)
 }
 
 #[tauri::command]
@@ -547,4 +544,150 @@ pub fn reanalyze_flac_waveform_cmd(
     }
 
     Ok(waveform_res)
+}
+
+// Phase 2.3.2-B: Artist Browsing & Query Commands
+#[tauri::command]
+pub fn get_artists_paged_cmd(
+    state: State<AppState>,
+    keyword: Option<String>,
+    sort_by: Option<String>,
+    sort_asc: Option<bool>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<PagedResult<ArtistSummary>, String> {
+    state
+        .db
+        .get_artists_paged(
+            keyword,
+            sort_by,
+            sort_asc,
+            offset.unwrap_or(0),
+            limit.unwrap_or(crate::db::artist_queries::DEFAULT_ARTIST_PAGE_LIMIT),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_artist_detail_cmd(
+    state: State<AppState>,
+    artist_id: String,
+) -> Result<Option<ArtistDetail>, String> {
+    state
+        .db
+        .get_artist_detail(&artist_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_artist_tracks_paged_cmd(
+    state: State<AppState>,
+    artist_id: String,
+    sort_by: Option<String>,
+    sort_asc: Option<bool>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Option<PagedResult<ArtistTrackItem>>, String> {
+    state
+        .db
+        .get_artist_tracks_paged(
+            &artist_id,
+            sort_by,
+            sort_asc,
+            offset.unwrap_or(0),
+            limit.unwrap_or(crate::db::artist_queries::DEFAULT_ARTIST_TRACK_PAGE_LIMIT),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_artist_albums_paged_cmd(
+    state: State<AppState>,
+    artist_id: String,
+    sort_by: Option<String>,
+    sort_asc: Option<bool>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Option<PagedResult<ArtistAlbumParticipation>>, String> {
+    state
+        .db
+        .get_artist_albums_paged(
+            &artist_id,
+            sort_by,
+            sort_asc,
+            offset.unwrap_or(0),
+            limit.unwrap_or(crate::db::artist_queries::DEFAULT_ARTIST_ALBUM_PAGE_LIMIT),
+        )
+        .map_err(|e| e.to_string())
+}
+
+// Phase 2.3.2-A / C1: Album Browsing, Detail & Lazy Cover Commands
+#[tauri::command]
+pub fn get_albums_paged_cmd(
+    state: State<AppState>,
+    keyword: Option<String>,
+    sort_by: Option<String>,
+    sort_asc: Option<bool>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<PagedResult<AlbumSummary>, String> {
+    let clamped_limit = limit
+        .unwrap_or(crate::db::library_queries::DEFAULT_ALBUM_PAGE_LIMIT)
+        .clamp(1, crate::db::library_queries::MAX_ALBUM_PAGE_LIMIT);
+    state
+        .db
+        .get_albums_paged(
+            keyword,
+            sort_by,
+            sort_asc,
+            offset.unwrap_or(0),
+            clamped_limit,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_album_detail_cmd(
+    state: State<AppState>,
+    album_id: String,
+) -> Result<Option<AlbumDetail>, String> {
+    state
+        .db
+        .get_album_detail(&album_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_track_cover_cmd(
+    state: State<AppState>,
+    track_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .db
+        .get_track_cover(&track_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_track_covers_batch_cmd(
+    state: State<AppState>,
+    track_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, Option<String>>, String> {
+    state
+        .db
+        .get_track_covers_batch(&track_ids)
+        .map_err(|e| e.to_string())
+}
+
+// Phase 2.3.2-C2-1: Batch Full Track Lookup by IDs
+#[tauri::command]
+pub fn get_tracks_by_ids_cmd(
+    state: State<AppState>,
+    track_ids: Vec<String>,
+    include_covers: Option<bool>,
+) -> Result<Vec<Track>, String> {
+    state
+        .db
+        .get_tracks_by_ids(&track_ids, include_covers.unwrap_or(false))
+        .map_err(|e| e.to_string())
 }

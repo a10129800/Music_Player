@@ -42,6 +42,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navItems = [
     { key: 'overview' as NavView, label: t.nav.overview, icon: LayoutDashboard, badge: null },
     { key: 'all' as NavView, label: t.nav.allMusic, icon: Music2, badge: trackCount > 0 ? trackCount : null },
+    { key: 'albums' as NavView, label: t.nav.albums, icon: Disc3, badge: null },
     { key: 'folders' as NavView, label: t.nav.folders, icon: FolderTree, badge: null },
     { key: 'playlists' as NavView, label: t.nav.playlists, icon: ListMusic, badge: null },
     { key: 'favorites' as NavView, label: t.nav.favorites, icon: Heart, badge: favoritesCount > 0 ? favoritesCount : null },

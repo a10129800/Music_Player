@@ -3,9 +3,18 @@ export interface Track {
   title: string;
   artist: string | null;
   album: string | null;
+  album_artist: string | null;
+  track_number: number | null;
+  track_total: number | null;
+  disc_number: number | null;
+  disc_total: number | null;
+  release_year: number | null;
+  release_date: string | null;
   duration_ms: number;
   file_path: string;
   file_size: number;
+  file_modified_time_ms: number | null;
+  metadata_scanned_at: string | null;
   sha256: string;
   format: string;
   sample_rate: number | null;
@@ -34,6 +43,11 @@ export interface Track {
   tags: Tag[];
   is_favorite: boolean;
 }
+
+export type MetadataFieldPatch<T> =
+  | { mode: 'keep' }
+  | { mode: 'clear' }
+  | { mode: 'set'; value: T };
 
 export interface Tag {
   id: string;
@@ -153,6 +167,7 @@ export interface WriteBackPreview {
 export type NavView =
   | 'overview'
   | 'all'
+  | 'albums'
   | 'folders'
   | 'playlists'
   | 'favorites'
@@ -203,4 +218,124 @@ export interface WaveformMultiRes {
   overview: StereoWaveform;
   medium: StereoWaveform;
   detail: StereoWaveform;
+}
+
+export interface PagedResult<T> {
+  items: T[];
+  total: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+}
+
+export type EffectiveAlbumArtistSource =
+  | 'explicit_album_artist'
+  | 'track_artist_unique'
+  | 'various_artists_inferred'
+  | 'unknown';
+
+export type AlbumUncertaintyReason = 'missing_album_artist';
+
+export interface AlbumSummary {
+  album_id: string;
+  title: string;
+  is_virtual_singles: boolean;
+  effective_album_artist: string | null;
+  effective_album_artist_source: EffectiveAlbumArtistSource;
+  is_album_artist_inferred: boolean;
+  is_uncertain: boolean;
+  uncertainty_reason: AlbumUncertaintyReason | null;
+  suggested_album_artist_hint: string | null;
+  track_count: number;
+  total_duration_ms: number;
+  release_year: number | null;
+  release_date: string | null;
+  disc_count: number;
+  has_cover: boolean;
+  representative_track_id: string | null;
+}
+
+export interface AlbumTrackItem {
+  id: string;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  album_artist: string | null;
+  track_number: number | null;
+  track_total: number | null;
+  disc_number: number | null;
+  disc_total: number | null;
+  release_year: number | null;
+  release_date: string | null;
+  duration_ms: number;
+  file_path: string;
+  format: string;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  channels: number | null;
+  bitrate: number | null;
+  status: string;
+  rating: number;
+  has_cover: boolean;
+  is_favorite: boolean;
+}
+
+export interface AlbumDetail {
+  summary: AlbumSummary;
+  tracks: AlbumTrackItem[];
+}
+
+export type ArtistAlbumRole = 'album_artist' | 'track_contributor' | 'both';
+
+export interface ArtistSummary {
+  artist_id: string;
+  name: string;
+  is_unknown_artist: boolean;
+  track_count: number;
+  album_count: number;
+  total_duration_ms: number;
+  has_cover: boolean;
+  representative_track_id: string | null;
+}
+
+export interface ArtistDetail {
+  artist_id: string;
+  name: string;
+  is_unknown_artist: boolean;
+  track_count: number;
+  album_count: number;
+  total_duration_ms: number;
+  has_cover: boolean;
+  representative_track_id: string | null;
+}
+
+export interface ArtistAlbumParticipation {
+  album: AlbumSummary;
+  role: ArtistAlbumRole;
+  matched_track_count: number;
+}
+
+export interface ArtistTrackItem {
+  id: string;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  album_artist: string | null;
+  track_number: number | null;
+  track_total: number | null;
+  disc_number: number | null;
+  disc_total: number | null;
+  release_year: number | null;
+  release_date: string | null;
+  duration_ms: number;
+  file_path: string;
+  format: string;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  channels: number | null;
+  bitrate: number | null;
+  status: string;
+  rating: number;
+  has_cover: boolean;
+  is_favorite: boolean;
 }

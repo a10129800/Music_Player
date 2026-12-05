@@ -65,3 +65,12 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+# Toolchain and local SDK
+.toolchain/
+
+# Local backup outputs and root binary artifacts
+.backups/
+/*.exe
+/*.msi
+/*.pdb

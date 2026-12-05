@@ -1,11 +1,11 @@
+use chrono::Local;
 use std::fs;
 use std::path::{Path, PathBuf};
-use chrono::Local;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::db::Database;
-use crate::metadata::{calculate_sha256, extract_metadata};
+use crate::metadata::{FileFingerprint, calculate_sha256, extract_metadata, is_metadata_stale};
 use crate::models::{ScanProgress, Track};
 
 const SUPPORTED_EXTS: &[&str] = &[
@@ -30,7 +30,10 @@ pub fn generate_waveform_peaks(duration_ms: i64, seed_str: &str) -> String {
     let mut peaks = Vec::with_capacity(count);
 
     for i in 0..count {
-        let pseudo = (((hash.wrapping_mul((i + 1) as u32)).wrapping_add((duration_ms / 100) as u32)) % 1000) as f32 / 1000.0;
+        let pseudo = (((hash.wrapping_mul((i + 1) as u32))
+            .wrapping_add((duration_ms / 100) as u32))
+            % 1000) as f32
+            / 1000.0;
         let value = 0.15 + (pseudo * 0.8);
         peaks.push((value * 100.0).round() / 100.0);
     }
@@ -66,9 +69,15 @@ pub fn scan_directory(
 
     let total = target_files.len();
     let mut added = 0;
-    let updated = 0;
+    let mut updated = 0;
     let mut errors = 0;
+    let existing_states = db
+        .get_track_scan_states()
+        .map_err(|e| format!("Failed loading track scan states: {}", e))?;
+
     let mut batch_tracks: Vec<Track> = Vec::with_capacity(50);
+    let mut batch_added: usize = 0;
+    let mut batch_updated: usize = 0;
     const BATCH_SIZE: usize = 50;
 
     for (_idx, original_path) in target_files.iter().enumerate() {
@@ -92,15 +101,40 @@ pub fn scan_directory(
             original_path.clone()
         };
 
+        let path_str = final_path.to_string_lossy().to_string();
+        let file_meta = match fs::metadata(&final_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("Cannot read metadata for {:?}: {}", final_path, e);
+                errors += 1;
+                continue;
+            }
+        };
+        let fingerprint = FileFingerprint::from_metadata(&file_meta);
+        if let Err(e) = fingerprint.sqlite_file_size() {
+            eprintln!("File size overflow for {:?}: {}", final_path, e);
+            errors += 1;
+            continue;
+        }
+
+        let existing_state = existing_states.get(&path_str);
+        if let Some(state) = existing_state {
+            if !is_metadata_stale(state, &fingerprint) {
+                continue;
+            }
+        }
+
         match extract_metadata(&final_path) {
             Ok(meta) => {
                 let now = Local::now().to_rfc3339();
-                let path_str = final_path.to_string_lossy().to_string();
 
                 // Auto-detect material type based on folder names or duration
                 let mut material_type = "一般歌曲".to_string();
                 let lower_path = path_str.to_lowercase();
-                if lower_path.contains("sfx") || lower_path.contains("sound effect") || lower_path.contains("音效") {
+                if lower_path.contains("sfx")
+                    || lower_path.contains("sound effect")
+                    || lower_path.contains("音效")
+                {
                     material_type = "音效 SFX".to_string();
                 } else if lower_path.contains("bgm") || lower_path.contains("背景音樂") {
                     material_type = "背景音樂 BGM".to_string();
@@ -110,7 +144,10 @@ pub fn scan_directory(
                     material_type = "遊戲音樂".to_string();
                 } else if lower_path.contains("soundtrack") || lower_path.contains("配樂") {
                     material_type = "影片配樂".to_string();
-                } else if lower_path.contains("pure") || lower_path.contains("純音樂") || lower_path.contains("instrumental") {
+                } else if lower_path.contains("pure")
+                    || lower_path.contains("純音樂")
+                    || lower_path.contains("instrumental")
+                {
                     material_type = "演奏／純音樂".to_string();
                 } else if meta.duration_ms > 0 && meta.duration_ms < 10000 {
                     material_type = "音效 SFX".to_string();
@@ -132,13 +169,24 @@ pub fn scan_directory(
                 }
 
                 let track = Track {
-                    id: Uuid::new_v4().to_string(),
+                    id: existing_state
+                        .map(|s| s.id.clone())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
                     title: meta.title,
                     artist: meta.artist,
                     album: meta.album,
+                    album_artist: meta.album_artist,
+                    track_number: meta.track_number,
+                    track_total: meta.track_total,
+                    disc_number: meta.disc_number,
+                    disc_total: meta.disc_total,
+                    release_year: meta.release_year,
+                    release_date: meta.release_date,
                     duration_ms: meta.duration_ms,
                     file_path: path_str,
                     file_size: meta.file_size,
+                    file_modified_time_ms: meta.file_modified_time_ms,
+                    metadata_scanned_at: meta.metadata_scanned_at,
                     sha256: meta.sha256,
                     format: meta.format,
                     sample_rate: meta.sample_rate,
@@ -169,11 +217,17 @@ pub fn scan_directory(
                 };
 
                 batch_tracks.push(track);
+                if existing_state.is_some() {
+                    batch_updated += 1;
+                } else {
+                    batch_added += 1;
+                }
 
                 if batch_tracks.len() >= BATCH_SIZE {
                     match db.insert_tracks_batch(&batch_tracks) {
                         Ok(()) => {
-                            added += batch_tracks.len();
+                            added += batch_added;
+                            updated += batch_updated;
                         }
                         Err(e) => {
                             eprintln!("Database batch insert error: {}", e);
@@ -181,6 +235,8 @@ pub fn scan_directory(
                         }
                     }
                     batch_tracks.clear();
+                    batch_added = 0;
+                    batch_updated = 0;
                 }
             }
             Err(e) => {
@@ -194,7 +250,8 @@ pub fn scan_directory(
     if !batch_tracks.is_empty() {
         match db.insert_tracks_batch(&batch_tracks) {
             Ok(()) => {
-                added += batch_tracks.len();
+                added += batch_added;
+                updated += batch_updated;
             }
             Err(e) => {
                 eprintln!("Database final batch insert error: {}", e);
@@ -215,14 +272,15 @@ pub fn scan_directory(
 }
 
 pub fn verify_library_integrity(db: &Database) -> Result<(usize, usize, usize), String> {
-    let tracks = db.get_tracks(None, None, None, None, None, None, None, None, None, None)
+    let tracks = db
+        .get_tracks(None, None, None, None, None, None, None, None, None, None)
         .map_err(|e| format!("DB query error: {}", e))?;
 
     let mut intact = 0;
     let mut missing = 0;
     let mut modified = 0;
 
-    let conn = db.conn.lock().unwrap();
+    let conn = db.lock_conn().map_err(|e| e.to_string())?;
 
     for track in tracks {
         let path = Path::new(&track.file_path);
@@ -231,7 +289,8 @@ pub fn verify_library_integrity(db: &Database) -> Result<(usize, usize, usize), 
             conn.execute(
                 "UPDATE tracks SET status = 'missing' WHERE id = ?1",
                 rusqlite::params![track.id],
-            ).ok();
+            )
+            .ok();
         } else {
             // Check file size & quick hash check
             if let Ok(current_sha) = calculate_sha256(path) {
@@ -240,19 +299,23 @@ pub fn verify_library_integrity(db: &Database) -> Result<(usize, usize, usize), 
                     conn.execute(
                         "UPDATE tracks SET status = 'unreadable' WHERE id = ?1",
                         rusqlite::params![track.id],
-                    ).ok();
+                    )
+                    .ok();
                 } else {
                     intact += 1;
                     if track.status != "normal" {
                         conn.execute(
                             "UPDATE tracks SET status = 'normal' WHERE id = ?1",
                             rusqlite::params![track.id],
-                        ).ok();
+                        )
+                        .ok();
                     }
                 }
             }
         }
     }
 
+    drop(conn);
+    db.invalidate_library_cache();
     Ok((intact, missing, modified))
 }

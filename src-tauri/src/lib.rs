@@ -72,7 +72,16 @@ pub fn run() {
             create_backup_cmd,
             restore_backup_cmd,
             get_flac_waveform_cmd,
-            reanalyze_flac_waveform_cmd
+            reanalyze_flac_waveform_cmd,
+            get_artists_paged_cmd,
+            get_artist_detail_cmd,
+            get_artist_tracks_paged_cmd,
+            get_artist_albums_paged_cmd,
+            get_albums_paged_cmd,
+            get_album_detail_cmd,
+            get_track_cover_cmd,
+            get_track_covers_batch_cmd,
+            get_tracks_by_ids_cmd
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

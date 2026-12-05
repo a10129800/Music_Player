@@ -15,6 +15,10 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { ProjectUsage, Tag, Track, TrackVersion, WriteBackPreview } from '../../types';
 import { Language, translations } from '../../i18n';
+import {
+  buildTrackMetadataPatchInput,
+  formatPositiveIntInput,
+} from '../../utils/trackMetadataEdit';
 
 interface TrackDetailModalProps {
   track: Track;
@@ -39,6 +43,10 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
   const [title, setTitle] = useState(track.title);
   const [artist, setArtist] = useState(track.artist || '');
   const [album, setAlbum] = useState(track.album || '');
+  const [albumArtist, setAlbumArtist] = useState(track.album_artist || '');
+  const [trackNumber, setTrackNumber] = useState(formatPositiveIntInput(track.track_number));
+  const [discNumber, setDiscNumber] = useState(formatPositiveIntInput(track.disc_number));
+  const [releaseYear, setReleaseYear] = useState(formatPositiveIntInput(track.release_year));
   const [materialType, setMaterialType] = useState(track.material_type);
   const [source, setSource] = useState(track.source);
   const [licenseType, setLicenseType] = useState(track.license_type);
@@ -48,6 +56,8 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
   const [aiPrompt, setAiPrompt] = useState(track.ai_prompt || '');
   const [rating, setRating] = useState(track.rating);
   const [notes, setNotes] = useState(track.notes || '');
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Versions state
   const [versions, setVersions] = useState<TrackVersion[]>([]);
@@ -78,12 +88,32 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
 
   // Save to SQLite
   const handleSaveMetadata = async () => {
+    const built = buildTrackMetadataPatchInput(track, {
+      title,
+      artist,
+      album,
+      albumArtist,
+      trackNumber,
+      discNumber,
+      releaseYear,
+    });
+    if (!built.ok) {
+      setSaveError(built.error);
+      return;
+    }
+
+    setSaveError(null);
+    setIsSaving(true);
     try {
-      await invoke('update_track_metadata', {
+      const updatedTrack = (await invoke('update_track_metadata', {
         id: track.id,
-        title,
-        artist: artist.trim() || null,
-        album: album.trim() || null,
+        title: built.payload.title,
+        artist: built.payload.artist,
+        album: built.payload.album,
+        albumArtist: built.payload.albumArtist,
+        trackNumber: built.payload.trackNumber,
+        discNumber: built.payload.discNumber,
+        releaseYear: built.payload.releaseYear,
         materialType,
         source,
         licenseType,
@@ -94,27 +124,15 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
         aiDate: null,
         rating,
         notes: notes.trim() || null,
-      });
+      })) as Track;
 
-      onUpdateTrack({
-        ...track,
-        title,
-        artist: artist.trim() || null,
-        album: album.trim() || null,
-        material_type: materialType,
-        source,
-        license_type: licenseType,
-        license_url: licenseUrl.trim() || null,
-        license_proof: licenseProof.trim() || null,
-        ai_tool: aiTool.trim() || null,
-        ai_prompt: aiPrompt.trim() || null,
-        rating,
-        notes: notes.trim() || null,
-      });
-
+      onUpdateTrack(updatedTrack);
       onClose();
     } catch (e) {
       console.error('Failed to update metadata:', e);
+      setSaveError(`儲存失敗: ${String(e)}`);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -280,6 +298,70 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
                     onChange={(e) => setArtist(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
                   />
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-slate-950/60 border border-slate-800/90 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-300">專輯與發行資訊（僅更新資料庫，不改動音檔）</span>
+                  <span className="text-[11px] text-slate-500">留白儲存將清除該欄位</span>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">專輯 (Album)</label>
+                    <input
+                      type="text"
+                      value={album}
+                      onChange={(e) => setAlbum(e.target.value)}
+                      placeholder="留空歸類為獨立單曲"
+                      className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">專輯演出者 (Album Artist)</label>
+                    <input
+                      type="text"
+                      value={albumArtist}
+                      onChange={(e) => setAlbumArtist(e.target.value)}
+                      placeholder="例如: Various Artists 或專輯主創"
+                      className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">音軌編號 (Track #)</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={trackNumber}
+                      onChange={(e) => setTrackNumber(e.target.value)}
+                      placeholder="正整數"
+                      className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">碟片編號 (Disc #)</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={discNumber}
+                      onChange={(e) => setDiscNumber(e.target.value)}
+                      placeholder="正整數"
+                      className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 font-medium mb-1">發行年份 (Release Year)</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={releaseYear}
+                      onChange={(e) => setReleaseYear(e.target.value)}
+                      placeholder="正整數"
+                      className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -550,6 +632,10 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
                     <span className="text-slate-200">{artist || '(空)'}</span>
                   </div>
                   <div className="flex justify-between text-slate-400">
+                    <span>將寫入專輯:</span>
+                    <span className="text-slate-200">{album.trim() || '(空)'}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-400">
                     <span>自動備份保護:</span>
                     <span className="text-emerald-400 font-semibold">✓ 寫入前自動建立 .bak 副本</span>
                   </div>
@@ -576,22 +662,32 @@ export const TrackDetailModal: React.FC<TrackDetailModalProps> = ({
           )}
         </div>
 
+        {/* Validation / Save Error Banner */}
+        {saveError && (
+          <div className="mx-6 mb-3 px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 flex items-center gap-2 shrink-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+            <span>{saveError}</span>
+          </div>
+        )}
+
         {/* Bottom Actions */}
         <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-slate-800 shrink-0 bg-slate-950/60">
           <button
             type="button"
+            disabled={isSaving}
             onClick={onClose}
-            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition"
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 text-xs transition"
           >
             關閉
           </button>
           <button
             type="button"
+            disabled={isSaving}
             onClick={handleSaveMetadata}
-            className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-md transition"
+            className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold shadow-md transition"
           >
             <Save className="w-4 h-4" />
-            <span>儲存至資料庫</span>
+            <span>{isSaving ? '儲存中...' : '儲存至資料庫'}</span>
           </button>
         </div>
       </div>
